@@ -55,6 +55,14 @@ review, one bounded repair can create a fresh proposal and three fresh reviews
 without changing the frozen scientific specification. Contradictory input
 semantics and unmet eligibility requirements remain recorded stops.
 
+Generated code and verifier files have an explicit **60,000 UTF-8 byte limit
+each**, checked before model review. Oversized output can receive one bounded
+compaction pass with its full previous source and unresolved findings; it cannot
+drop controls or weaken verification. This budget is separate from correctness
+revision. The [size-recovery guide](docs/workflows/RECOVERY.md#recover-from-oversized-generated-source)
+also provides a narrow, evidence-checked recovery for an older round that stopped
+at the size check before its target implementation was reviewed or executed.
+
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
 - [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
 - [Check DSH launch and file writing](docs/workflows/DSH_PROBE.md)

@@ -36,7 +36,8 @@ record. See [design revision](#resolve-specific-controls-before-execution).
 
 With `--execute`, DSH writes the implementation and verifier. The companion
 checks protocol identity, exact parameters, decision rule and time budget,
-then runs three fresh review contexts concurrently. They examine protocol
+then checks that both complete scripts fit the declared source budget before
+running three fresh review contexts concurrently. They examine protocol
 fidelity, algorithm correctness, and verifier/statistical validity. Every review
 must complete and find the implementation aligned; a concrete blocking issue
 from any reviewer stops adoption. The harness does not use a majority vote to
@@ -47,6 +48,13 @@ previous authored files and exact feedback, writes a new proposal, and three
 fresh contexts review it. The frozen scientific specification stays unchanged.
 An explicit protocol/data contradiction or `reject` requires a new protocol;
 it is not repaired by changing code until a reviewer approves it.
+
+Each script must fit **60,000 UTF-8 bytes**, including comments and whitespace.
+The author sees this limit up front, with soft readability targets of about
+400 code lines and 200 verifier lines. The line targets do not override the
+frozen protocol or independent verification. Oversized output enters a separate
+bounded compaction step before any reviewer sees it; sources are never silently
+truncated. See [source size and compaction](#keep-generated-source-reviewable).
 
 The DSH handoff uses stdin and a 96 KiB UTF-8 prompt budget; discovery supplies
 the frozen task to `lab` through `--problem-file`. Bounded excerpts point to the
@@ -68,6 +76,7 @@ two stages whose tasks can run concurrently:
 | Adjudication | One subsequent call. | An explicit disposition for every hypothesis and one eligible candidate. |
 | Design revision, when needed | One amendment call followed by one control-review call; default maximum one pair. | Explicit resolution of every carried control, with protected scientific commitments unchanged. |
 | DSH authoring | One reserved slot while the coding agent writes the implementation and checker. | Code and an experiment specification bound to the frozen protocol. |
+| Source compaction, when needed | One new DSH session before source review; default maximum one per round. | Complete readable scripts within the byte limit, with the specification and unresolved findings preserved. |
 | Implementation review | Three simultaneous calls focused on protocol fidelity, algorithm correctness and verifier/statistical validity. | All three reviews complete, with no blocking issue or veto. |
 | Code revision, when eligible | One new DSH session followed by three fresh reviews; default maximum one revision. | Unchanged scientific specification and explicit resolution of carried findings. |
 | Numerical experiment | `lab` executes the code and verifier; no planning inference is needed for the calculation. | Recorded artifacts and an actual numerical verdict, or a recorded execution failure. |
@@ -97,6 +106,7 @@ The default is:
 image_derived_graphs = true
 max_design_revisions = 1  # 0 disables; maximum 2
 max_implementation_revisions = 1  # code repair after review; 0 disables; maximum 2
+max_implementation_compactions = 1  # source-size repair before review; 0 disables; maximum 2
 ```
 
 An advanced candidate with missing controls, or a candidate explicitly marked
@@ -150,6 +160,38 @@ independent confirmation. The model roles use the same underlying model and are
 not independent replications. A fixed decision rule constrains how a returned
 metric is classified; a trusted checker is still necessary to establish that
 the metric was correctly computed.
+
+## Keep generated source reviewable
+
+The shared [source-budget module](../../discovery_budget.py) defines the
+60,000-byte limit and the author instructions. Use straightforward functions
+and declared libraries, avoid speculative frameworks and redundant wrappers,
+and retain the checks required by the actual contract: ID joins, units, finite
+values, coverage, stopping conditions and small exact cases. Do not minify code,
+hide executable helpers outside the reviewed scripts, or remove independent
+verification to fit.
+
+`[research].max_implementation_compactions` defaults to 1 and accepts 0–2. It is
+a total per-round budget, frozen separately from `max_implementation_revisions`.
+A size failure consumes no source-review calls. If compaction is available, DSH
+receives the exact sizes and overages plus the complete previous code, verifier,
+specification and findings through a hash-bound `implementation_compaction`
+context. The file handoff permits at most 512 KiB per file and 1 MiB in total;
+larger contexts stop explicitly. The original proposal stays intact. Every
+specification field except the code/verifier paths remains fixed, and earlier
+review findings remain obligations for the next three fresh reviews.
+
+The runner records `implementation_size_00.json` and subsequent
+`implementation_size_<revision>_compaction_<count>.json` receipts, with two-digit
+indices, full hashes, byte and line counts, and per-file overages. Compaction
+does not reset the correctness-revision budget or authorize another vote on
+previously reviewed unchanged code. If size recovery cannot proceed, the round
+records `execution.json` with `tested: false`, `source_budget` and a
+`repair_stop_reason`, plus a deterministic postmortem without another model call.
+This is an authoring failure, not a test of the hypothesis.
+
+For the narrow recovery of an older round that failed at the former size guard,
+see [recovering oversized generated source](RECOVERY.md#recover-from-oversized-generated-source).
 
 ## Prepare a new study
 
@@ -216,6 +258,7 @@ http_retries = 2
 image_derived_graphs = true
 max_design_revisions = 1
 max_implementation_revisions = 1
+max_implementation_compactions = 1
 # data_contract = "data_contract.json"
 ```
 
@@ -461,6 +504,9 @@ one-pair budget permits ten in an executable cycle before schema repairs.
 Each eligible code revision adds one DSH authoring session and three fresh
 implementation reviews. With one design amendment and one code revision, that
 is thirteen direct calls plus the two DSH sessions' own model/tool turns.
+Each source compaction adds a bounded DSH session before the affected source
+review; an oversized draft itself receives no review calls. A final size stop
+uses a deterministic postmortem instead of a result-interpretation call.
 Early stops can use fewer calls. DSH performs its own additional tool/model turns
 inside a bounded subprocess timeout. Token usage and responses returned by the
 local endpoint are retained. Schema repair adds up to `schema_retries` calls per
@@ -484,6 +530,7 @@ Each `.discovery/rounds/<id>/` contains:
 - the frozen data contract and measured profile when configured;
 - source-ID mappings and the exact coding prompt;
 - indexed implementation reviews and prior-source feedback files for any code repairs;
+- source-size receipts, original oversized proposals and any compaction handoffs;
 - lab handoff logs and the actual attempt verdict when execution occurred;
 - result interpretation and any snapshotted diagnostic images.
 

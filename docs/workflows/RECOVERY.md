@@ -18,9 +18,10 @@ error message to 86,400 seconds while leaving its condition at 7,200. Keep a
 record of that patch before taking the updated branch. The runtime condition and
 message must agree; increasing a message alone cannot change a budget.
 
-The discovery, prompt-transport and design-revision PRs have been merged. The
-current follow-up branch is `fix/implementation-feedback`, based on `main`; it
-adds input-contract inspection, bounded code revision and transport recovery.
+The discovery, prompt-transport, design-revision and implementation-feedback
+PRs have been merged. The current follow-up branch is
+`fix/implementation-size-recovery`, based on `main`; it adds explicit source
+budgets, bounded compaction and recovery of a proven pre-review size failure.
 The later handoff also reports uncommitted changes to `lab`. Preserve the actual
 diff; its prose description is not a review of those exact bytes. For the paths
 in the handoff, when
@@ -32,9 +33,9 @@ study_dir=/home/dormage/Documents/Research/FungiDSH/study
 git -C "$harness_dir" status --short
 git -C "$harness_dir" diff -- lab discovery.py
 git -C "$harness_dir" stash push -m "Preserve local harness changes before recovery update" -- lab discovery.py
-git -C "$harness_dir" fetch origin main fix/implementation-feedback
-git -C "$harness_dir" switch --create fix/implementation-feedback \
-  --track origin/fix/implementation-feedback
+git -C "$harness_dir" fetch origin main fix/implementation-size-recovery
+git -C "$harness_dir" switch --create fix/implementation-size-recovery \
+  --track origin/fix/implementation-size-recovery
 ```
 
 This preserves the reported edit in Git's stash and switches the existing
@@ -67,6 +68,7 @@ http_retries = 2
 image_derived_graphs = true
 max_design_revisions = 1
 max_implementation_revisions = 1
+max_implementation_compactions = 1
 # data_contract = "data_contract.json"
 ```
 
@@ -330,9 +332,85 @@ execution. New concrete correctness problems may still be raised; a checklist
 is not a reason to ignore a bug. The full history appears in
 `execution.json.implementation_history`, indexed `implementation_review_*.json`
 files and preserved proposal directories. Completed old rounds are not reopened
-or rewritten by this feature.
+or rewritten by the correctness-revision feature. The separately scoped
+[size recovery](#recover-from-oversized-generated-source) below applies only
+before the target implementation received a review or numerical execution.
 
-### Offline novelty reports
+## Recover from oversized generated source
+
+The operator reported that round `r20261128T193257-05456401` stopped after about
+2.5 hours with `generated script exceeds the implementation-review budget`.
+Its reported `derive.py` was 85,669 bytes and `verify.py` was 109,368 bytes; no
+reviewer saw that oversized revision and no numerical verdict existed. This
+failure does not justify raising the review limit or discarding the earlier
+planning and review evidence.
+
+The [source-budget module](../../discovery_budget.py) now gives the author the
+same **60,000 UTF-8 bytes per script** limit enforced before review. About
+400 code lines and 200 verifier lines are soft readability targets, not hard
+caps that invite minification or omitted controls. The author must keep the
+registered computations, stopping rules and independent verifier. Compact
+functions and declared libraries are preferable to duplicated checks and
+speculative frameworks; missing a required check remains a real defect.
+
+New rounds have a separate `[research].max_implementation_compactions` budget:
+default 1, range 0–2, total for the round. An oversized draft is measured without
+model review, then a fresh DSH session can rewrite it under the identical
+specification. The full prior source and every unresolved finding travel by
+file in an `implementation_compaction` context, bounded at 512 KiB per file and
+1 MiB for the complete handoff. No source is truncated or discarded. A compact
+replacement still faces the three normal reviews and retains the already-used
+correctness-revision budget; size repair cannot obtain extra votes on unchanged
+reviewed code.
+
+Inspect the `implementation_size_<revision>.json` and
+`implementation_size_<revision>_compaction_<count>.json` receipts (two-digit
+indices) for exact hashes, bytes, lines and overages. An exhausted size budget
+or an unavailable bounded handoff produces `execution.json` with `tested: false`,
+`source_budget` and `repair_stop_reason`. Its postmortem is deterministic and
+does not spend another model call describing a known size failure.
+
+### Recover the reported stopped round without repeating planning
+
+First validate the saved evidence without making model calls or changing the
+round:
+
+```bash
+python3 "$harness_dir/discovery.py" recover-implementation \
+  --project "$study_dir" --round r20261128T193257-05456401
+```
+
+The command prints a JSON assessment. It checks the frozen planning inputs,
+data/profile binding, protocol and full experiment specification, source hashes,
+earlier reviews and current ledger. It requires the exact legacy size failure
+and an oversized target that has not been reviewed, adopted or attempted.
+Absence of a verdict alone is insufficient. Changed artifacts, ambiguous
+downstream activity or a previously claimed recovery stop the command.
+
+After that validation succeeds, this explicit action grants one compaction of
+that saved target and continues through the normal reviews and execution gates:
+
+```bash
+python3 "$harness_dir/discovery.py" recover-implementation \
+  --project "$study_dir" --round r20261128T193257-05456401 \
+  --dsh-profile headless --timeout 900 --execute
+```
+
+Use `--config /absolute/path/discovery.toml` if needed. This is a single recovery
+grant for the proven size failure, not general execution resume. It reuses the
+saved plan and retains the consumed correctness-revision budget. A durable
+claim marker prevents a second grant, including after a crash; do not delete
+that marker to rerun uncertain work. The original `error.json`, proposals and
+reviews remain intact. Do not use `lab init --force`, overwrite the old sources,
+change the graph definition, or relax a scientific threshold to make recovery
+eligible. A scientific or data-contract change needs a new recorded protocol.
+
+Passing the data contract establishes consistency with the declared inputs.
+The reported selector excluding virtual-root children while leaving `active`
+unused remains an operator declaration until the exporter semantics are
+documented; successful size recovery does not validate that biological choice.
+
+## Offline novelty reports
 
 With `novelty = "record"`, query strings from a profile without web access are
 retained as unverified declarations and warned about. They do not receive
@@ -341,7 +419,7 @@ unset. A separate actual local-corpus check can still be `corpus_checked`.
 `novelty = "require"` remains strict, and the published-claim and malformed-source
 gates remain. Do not silently convert invented web searches into evidence.
 
-### Surviving lock files
+## Surviving lock files
 
 Both tools use kernel `flock`. A lock pathname normally remains after the
 process releases ownership or exits. Do not delete it on the basis of stale PID
@@ -364,6 +442,8 @@ The runner uses three concurrent roles at two points in an executable cycle:
    protocol fidelity, algorithm correctness and verifier/statistical validity.
    An eligible code revision adds one DSH authoring session and three fresh
    source reviews, within the frozen implementation-revision budget.
+   Oversized output is compacted before its review, within the separate total
+   compaction budget; the oversized draft itself receives no review calls.
 4. If all three reviews complete without a blocking issue, `lab` runs the
    numerical experiment. A subsequent interpretation call reads its recorded
    outcome and proposes the next informative step.
@@ -379,6 +459,8 @@ repairs: three initial roles, one adjudicator, three source reviewers and one
 interpreter. Each completed design amendment adds two direct calls, with one
 pair allowed by default. Each code revision adds three direct review calls and
 another bounded DSH authoring session, with one revision allowed by default.
+Each source compaction adds a DSH session before the affected review stage.
+A final size stop has a deterministic postmortem and no interpretation call.
 DSH authoring adds its own bounded model/tool turns,
 `schema_retries` adds up to two calls per structured role, and transient HTTP
 responses have the separate transport-attempt budget. These are expected
@@ -584,6 +666,7 @@ completed protocol until it gives a desirable answer.
 | HTTP read timeout | No complete response was received before the configured wait expired. | Retain the failed call, check the endpoint and timeout, and explicitly retry that stage. It is not evidence against the hypothesis. |
 | Missing lock, claims or dependency | The study cannot run the proposed experiment yet. | Finish local setup before making expensive planning calls with `--execute`. |
 | `Argument list too long` / `E2BIG` at DSH launch | The prompt exceeded the operating system's argument limit before the agent started. | Update the bounded disclosure and stdin handoff; retain full-exposure provenance and the failed record. |
+| Generated script exceeds the implementation-review budget | An authored script is too large for complete review; no scientific verdict follows from this stop. | Use explicit source budgets and bounded compaction; a proven older pre-review size failure can use `recover-implementation` without repeating planning. |
 
 Valid scientific rejection, uncertainty or a request for new data is not a schema
 failure. Do not repeatedly repair those answers until they advance a hypothesis.
