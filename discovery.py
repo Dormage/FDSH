@@ -282,6 +282,9 @@ def research_history(project):
         result = read_json(execution) if execution.exists() else {}
         postmortem = path.parent / "postmortem.json"
         retry = launch_retry_evidence(project, path.parent, row)
+        review = row.get("adjudication")
+        if review is None and (path.parent / "adjudication.json").exists():
+            review = read_json(path.parent / "adjudication.json")
         entry = {"round": row["round"], "hypotheses": row["hypotheses"],
                  "selected_hypothesis": row.get("selected_hypothesis"),
                  "status": row["status"], "blocking_reasons": row["blocking_reasons"],
@@ -294,6 +297,12 @@ def research_history(project):
                  "retryable_launch_failure": retry is not None}
         if retry is not None:
             entry["launch_retry_evidence"] = retry
+        if isinstance(review, dict):
+            # A generic "missing controls" blocker cannot teach the next
+            # proposal what to change. Keep the candidate-specific critique.
+            entry["candidate_reviews"] = review.get("candidates", [])
+            if "control_checks" in review:
+                entry["control_checks"] = review["control_checks"]
         history.append(entry)
     return history
 
@@ -313,6 +322,10 @@ def history_context(history):
                            "id", "purpose", "statement", "primary_outcome", "baseline", "decision")}
                                       for hyp in row["hypotheses"]],
                        "result": row.get("result"), "postmortem": row.get("postmortem"),
+                       **({"candidate_reviews": row["candidate_reviews"]}
+                          if "candidate_reviews" in row else {}),
+                       **({"control_checks": row["control_checks"]}
+                          if "control_checks" in row else {}),
                        **({"retryable_launch_failure": True,
                            "launch_retry_evidence": row["launch_retry_evidence"]}
                           if row.get("retryable_launch_failure") and row.get("launch_retry_evidence") else {})})
@@ -708,13 +721,18 @@ def model_config(path):
     retries = cfg.get("schema_retries", 2)
     if type(retries) is not int or not 0 <= retries <= 2:
         raise ContractError("schema_retries must be an integer from 0 to 2")
-    requires_vision = document.get("research", {}).get("image_derived_graphs", False)
+    research = document.get("research", {})
+    requires_vision = research.get("image_derived_graphs", False)
     if type(requires_vision) is not bool:
         raise ContractError("research.image_derived_graphs must be a TOML boolean")
+    revisions = research.get("max_design_revisions", 1)
+    if type(revisions) is not int or not 0 <= revisions <= 2:
+        raise ContractError("research.max_design_revisions must be an integer from 0 to 2")
     return {"base_url": cfg["base_url"].rstrip("/"), "name": cfg["name"],
             "api_key_env": cfg.get("api_key_env", ""), "max_parallel": concurrency,
             "timeout_s": timeout, "max_tokens": tokens, "temperature": temperature,
-            "image_derived_graphs": requires_vision, "schema_retries": retries}
+            "image_derived_graphs": requires_vision, "schema_retries": retries,
+            "max_design_revisions": revisions}
 
 
 @contextlib.contextmanager
@@ -1136,6 +1154,78 @@ Use decision=reject, revise or needs_new_data for candidates not advanced.
 next_experiment is the ID of one candidate marked advance, or null.
 """
 
+# Saved verbatim in new settings. Resume uses that saved text, so adding guidance
+# does not mutate an already frozen context or invalidate older role checkpoints.
+PLANNING_POLICY = """Distinguish a missing observation from a computable conditional question.
+Static data can support structural associations, exact graph algorithms,
+measurement audits, sensitivity studies, and explicitly conditional simulations
+or model comparisons. A simulated outcome is not an observation of biological
+function, but its being simulated alone does not make the computation infeasible.
+Actual cytoplasmic flow, causal growth or observed biological resilience require
+the corresponding observations or validation. Keep each conclusion within its
+stated measurement or model assumptions.
+Every missing control must name a specific feasible procedure, required data or
+output artifact, or identify the evidence that is unavailable. Do not require
+unrelated controls for every experiment. Sensitivity, calibration disagreement
+and failed robustness are possible outcomes to report; do not require a favorable
+or stable result before allowing a prespecified test to run. Do not count crops,
+edges, reviewer votes or unit conversions as independent biological replicates.
+Unknown plate identity permits colony-level grouping, not an assertion that the
+colonies are independent biological replicates.
+"""
+
+DESIGN_MUTABLE_FIELDS = frozenset({
+    "negative_controls", "robustness_checks", "algorithm_outline", "computational_budget",
+    "confounders", "required_data", "unit_of_analysis", "replication_plan"})
+DESIGN_APPEND_ONLY_FIELDS = frozenset({"negative_controls", "robustness_checks", "confounders", "required_data"})
+
+PROTOCOL_REVISER = """Revise only the nominated draft protocol before any implementation or numerical execution.
+This is an explicit scientific design amendment, not a schema repair or a result.
+Return at most one complete hypothesis with the same ID, or no hypotheses and a
+substantive abstain_reason when this limited revision cannot make it executable.
+Preserve every field except negative_controls, robustness_checks, algorithm_outline,
+computational_budget, confounders, required_data, unit_of_analysis and replication_plan.
+Existing negative_controls, robustness_checks, confounders and required_data entries
+must remain verbatim; append justified additions. In particular, preserve the
+statement, purpose, data_scope, uses_images, availability, falsifier, prediction,
+primary outcome, baseline, decision rule, executable parameters, minimum effect,
+stopping rule and source citations exactly. Do not raise a runtime budget or add
+undeclared parameter choices. If those commitments must change, abstain and explain
+the need for a new protocol instead of optimizing the outcome or wording for approval.
+Address every carried control ID once in control_responses. Give its disposition
+(addressed, not_applicable, requires_new_data), a substantive justification, and
+protocol_fields naming the actual top-level fields that implement or explain it.
+A not_applicable response must explain the specific scope or estimand; it is not
+permission to remove an inconvenient check. Add feasible, executable operations
+and artifacts, not assurances that the desired result will occur. Unit conversion
+is not independent evidence; report sensitivity or disagreement without forcing
+stability. Human image labels may provide localized audit evidence, but are not
+new biological replicates. Preserve the distinction between suspect extraction
+artifacts and proven biological fusion, repair or function. No observations have
+been newly supplied. Return the exact JSON contract and a change_summary.
+"""
+
+CONTROL_ADJUDICATOR = """Review the revised draft and explicitly adjudicate every carried control.
+You are a fresh review context. Judge the proposed procedures and evidence needs;
+do not invent results, mark robustness as achieved, or remove a blocker simply to
+reach execution. The original critique and every earlier carried control remain
+in scope. Return one control_checks entry per supplied control ID, each with
+status resolved, unresolved or needs_new_data, a substantive justification and
+protocol_fields naming the actual top-level fields supporting that assessment.
+Resolved means that the registered design addresses the issue (or the issue is
+specifically inapplicable to its estimand), not that an experiment has succeeded.
+Only advance the nominated hypothesis when all carried controls are resolved,
+missing_controls is empty and every original fatal risk is explicitly handled.
+Risks use the original skeptic:N / measurement_auditor:N IDs. Do not erase a risk
+by assertion. Preserve all other candidates' entries verbatim. next_experiment
+may be the nominated ID or null; do not switch to another candidate in this stage.
+Use revise for a feasible unresolved design, needs_new_data for unavailable
+evidence and reject for an invalid question. Include any newly discovered concrete
+required controls in missing_controls. Conditional model comparisons and exact
+algorithm tests can be executable with static data; biological functional claims
+still require the relevant observations. Return the exact JSON contract.
+"""
+
 
 def validate_hypotheses(doc, source_ids):
     hypotheses = doc.get("hypotheses")
@@ -1339,9 +1429,11 @@ def run_round(project, config_path, corpus, question, brief_path, packet_path=No
                 packet_path = packet_dir / "packet.json"
             write_new(destination / "settings.json", {**config, "question": question,
                                                        "brief_sha256": file_hash(destination / "brief.md"),
-                                                       "images_supplied": bool(packet)})
+                                                       "images_supplied": bool(packet),
+                                                       "planning_policy": PLANNING_POLICY})
             write_new(destination / "preflight.json", environment)
-            context = planning_context(question, brief, retrieval, history, packet, environment)
+            context = planning_context(question, brief, retrieval, history, packet, environment,
+                                       planning_policy=PLANNING_POLICY)
             freeze_round_inputs(destination, context)
             _continue_round(project, destination, config, context, retrieval, history, packet,
                             packet_path, execute, dsh_profile, timeout)
@@ -1351,7 +1443,7 @@ def run_round(project, config_path, corpus, question, brief_path, packet_path=No
     return destination
 
 
-def planning_context(question, brief, retrieval, history, packet, environment=None):
+def planning_context(question, brief, retrieval, history, packet, environment=None, planning_policy=None):
     context = ("# Question\n" + question + "\n# Development-data brief\n" + brief
                + "\n# Frozen local source cards\n" + canonical(retrieval["hits"])
                + "\n# Image packet metadata\n" + canonical(packet)
@@ -1363,6 +1455,8 @@ def planning_context(question, brief, retrieval, history, packet, environment=No
         context += ("\n# Registered execution environment and setup checks\n" + canonical(environment)
                     + "\nUse only the declared installed packages. An unlisted library is not available "
                       "to this experiment; propose a supported implementation or request a new environment.\n")
+    if planning_policy is not None:
+        context += "\n# Frozen planning policy\n" + planning_policy
     return context
 
 
@@ -1480,6 +1574,12 @@ def resume_round(project, round_id, config_path=None, execute=False, dsh_profile
                 if file_hash(contained(destination, name)) != sha:
                     raise ContractError(f"round checkpoint input changed: {name}")
         settings = read_json(destination / "settings.json")
+        # Design amendments are bounded by the original round, not by how often
+        # an interrupted operation is resumed. Legacy rounds had no such stage.
+        revision_limit = settings.get("max_design_revisions", 0)
+        if type(revision_limit) is not int or not 0 <= revision_limit <= 2:
+            raise ContractError("frozen design revision budget is invalid")
+        config = {**config, "max_design_revisions": revision_limit}
         for key in ("base_url", "name", "temperature", "image_derived_graphs"):
             if settings.get(key) != config.get(key):
                 raise ContractError(f"resume cannot change scientific/model setting {key}; start a new round")
@@ -1491,7 +1591,8 @@ def resume_round(project, round_id, config_path=None, execute=False, dsh_profile
         packet = validate_packet(packet_path) if packet_path else None
         preflight_path = destination / "preflight.json"
         environment = read_json(preflight_path) if preflight_path.exists() else None
-        context = planning_context(settings["question"], brief, retrieval, history, packet, environment)
+        context = planning_context(settings["question"], brief, retrieval, history, packet, environment,
+                                   planning_policy=settings.get("planning_policy"))
         if receipt_path.exists():
             if digest(context) != receipt["context_sha256"]:
                 raise ContractError("round checkpoint context changed")
@@ -1533,6 +1634,173 @@ def save_stage_output(destination, name, output):
         else:
             raise ContractError(f"existing {name} output differs from its accepted checkpoint")
     write_new(path, output)
+
+
+def _design_control_rows(document, key, controls, hypothesis):
+    """Require explicit accounting without treating a model judgment as evidence."""
+    rows = document.get(key)
+    expected = {control["id"] for control in controls}
+    if (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
+            or len(rows) != len(expected) or {row.get("control_id") for row in rows} != expected):
+        raise ContractError(f"{key} must account exactly once for every carried control ID")
+    for row in rows:
+        text_field(row, "justification", 20)
+        fields = string_list(row, "protocol_fields", True)
+        if not set(fields) <= set(hypothesis):
+            raise ContractError(f"{key} references a protocol field that does not exist")
+    return rows
+
+
+def validate_design_revision(document, original, source_ids, controls):
+    hypotheses = validate_hypotheses(document, source_ids)
+    if len(hypotheses) > 1 or (hypotheses and hypotheses[0]["id"] != original["id"]):
+        raise ContractError("design revision must preserve the nominated hypothesis ID")
+    text_field(document, "change_summary", 20)
+    revised = hypotheses[0] if hypotheses else original
+    responses = _design_control_rows(document, "control_responses", controls, revised)
+    if any(row.get("disposition") not in ("addressed", "not_applicable", "requires_new_data") for row in responses):
+        raise ContractError("invalid control disposition in design revision")
+    if not hypotheses:
+        return []
+    for key in (set(original) | set(revised)) - DESIGN_MUTABLE_FIELDS:
+        if (key not in original or key not in revised
+                or canonical(original[key]) != canonical(revised[key])):
+            raise ContractError(f"design revision changed protected protocol field: {key}; start a new round")
+    for key in DESIGN_APPEND_ONLY_FIELDS:
+        if not set(original.get(key, [])) <= set(revised.get(key, [])):
+            raise ContractError(f"design revision removed an existing {key} commitment")
+    return hypotheses
+
+
+def validate_control_adjudication(document, hypotheses, previous, target, controls, outputs):
+    validate_adjudication(document, hypotheses)
+    _design_control_rows(document, "control_checks", controls, target)
+    if any(row.get("status") not in ("resolved", "unresolved", "needs_new_data")
+           for row in document["control_checks"]):
+        raise ContractError("invalid control check status")
+    if document.get("next_experiment") not in (None, target["id"]):
+        raise ContractError("control adjudication cannot select a different hypothesis")
+    earlier = {row["hypothesis_id"]: row for row in previous["candidates"]}
+    for candidate in document["candidates"]:
+        if candidate["hypothesis_id"] != target["id"]:
+            if canonical(candidate) != canonical(earlier[candidate["hypothesis_id"]]):
+                raise ContractError("control adjudication changed an unrelated candidate decision")
+            continue
+        expected = {f"{role}:{index}" for role in ("skeptic", "measurement_auditor")
+                    for index, _risk in enumerate(outputs[role].get("fatal_risks", []))}
+        ids = [response["risk_id"] for response in candidate.get("risk_responses", [])]
+        if len(ids) != len(set(ids)) or not set(ids) <= expected:
+            raise ContractError("control adjudication contains an unknown or duplicate original risk ID")
+    # A missing risk response, unresolved control, or unavailable evidence is a
+    # scientific blocker below, not a schema repair request to erase that issue.
+
+
+def revise_design(client, destination, config, context, outputs, hypotheses, adjudication, source_ids):
+    """Amend one draft, at most twice, before freezing any executable protocol.
+
+    Checkpoint names are stage-specific. Replaying this orchestration on resume
+    reuses accepted responses without resetting either stage or schema budgets.
+    Initial hypotheses/adjudication remain untouched on disk.
+    """
+    limit = config.get("max_design_revisions", 0)
+    if not limit:
+        return hypotheses, adjudication, [], []
+    reviews = {row["hypothesis_id"]: row for row in adjudication["candidates"]}
+    selected = adjudication.get("next_experiment")
+    eligible = [hyp for hyp in hypotheses if reviews[hyp["id"]]["missing_controls"]
+                and hyp["available_now"] and (
+                    (selected == hyp["id"] and reviews[hyp["id"]]["decision"] == "advance")
+                    or (selected is None and reviews[hyp["id"]]["decision"] == "revise"))
+                and not any(response["handling"] == "requires_new_data"
+                            for response in reviews[hyp["id"]].get("risk_responses", []))]
+    if not eligible:
+        return hypotheses, adjudication, [], []
+    original = eligible[0]
+    original_adjudication = adjudication
+    target_id = original["id"]
+    controls, revisions, blocks = [], [], []
+    current = original
+
+    def carry(items):
+        seen = {control["text"] for control in controls}
+        for text in items:
+            if text not in seen:
+                controls.append({"id": f"C{len(controls) + 1}", "text": text})
+                seen.add(text)
+
+    carry(reviews[target_id]["missing_controls"])
+    final_checks = {}
+    for index in range(1, limit + 1):
+        if len(controls) > 32:
+            blocks.append("design review exceeds the 32-control budget; scope a new protocol")
+            break
+        stage = f"{index:02d}"
+        evidence = {"nominated_hypothesis": current, "all_hypotheses": hypotheses,
+                    "adjudication": adjudication, "original_role_outputs": outputs,
+                    "original_adjudication": original_adjudication,
+                    "carried_controls": controls, "prior_design_revisions": revisions,
+                    "fatal_risk_ids": [f"{role}:{i}" for role in ("skeptic", "measurement_auditor")
+                                       for i, _ in enumerate(outputs[role].get("fatal_risks", []))]}
+        revision = client.structured_call(
+            "protocol_reviser_" + stage,
+            context + "\n# Design revision evidence\n" + canonical(evidence) + "\n# Your task\n" + PROTOCOL_REVISER,
+            lambda doc: validate_design_revision(doc, current, source_ids, controls),
+            schema=role_schema("protocol_reviser", source_ids=source_ids, controls=controls, target=current))
+        save_stage_output(destination, "protocol_reviser_" + stage, revision)
+        revised = validate_design_revision(revision, current, source_ids, controls)
+        audit = {"iteration": index, "hypothesis_id": target_id,
+                 "before_sha256": digest(current), "after_sha256": digest(revised[0]) if revised else None,
+                 "controls": [dict(control) for control in controls],
+                 "revision_file": "protocol_reviser_" + stage + ".json",
+                 "change_summary": revision["change_summary"],
+                 "control_responses": revision["control_responses"]}
+        if not revised:
+            blocks.append("design revision abstained: " + revision["abstain_reason"])
+            audit["status"] = "abstained"
+            revisions.append(audit)
+            save_stage_output(destination, "design_revision_" + stage, audit)
+            break
+        current = revised[0]
+        hypotheses = [current if hyp["id"] == target_id else hyp for hyp in hypotheses]
+        unavailable = [row for row in revision["control_responses"] if row["disposition"] == "requires_new_data"]
+        if unavailable:
+            blocks.extend("design control " + row["control_id"] + " requires new data: " + row["justification"]
+                          for row in unavailable)
+            audit["status"] = "needs_new_data"
+            revisions.append(audit)
+            save_stage_output(destination, "design_revision_" + stage, audit)
+            break
+        review_evidence = {**evidence, "nominated_hypothesis": current, "all_hypotheses": hypotheses,
+                           "revision": revision}
+        reviewed = client.structured_call(
+            "control_adjudicator_" + stage,
+            context + "\n# Revised design evidence\n" + canonical(review_evidence)
+            + "\n# Your task\n" + CONTROL_ADJUDICATOR,
+            lambda doc: validate_control_adjudication(doc, hypotheses, adjudication, current, controls, outputs),
+            schema=role_schema("control_adjudicator", hypotheses=hypotheses, controls=controls, target=current))
+        save_stage_output(destination, "control_adjudicator_" + stage, reviewed)
+        audit.update({"review_file": "control_adjudicator_" + stage + ".json",
+                      "status": "reviewed", "control_checks": reviewed["control_checks"]})
+        revisions.append(audit)
+        save_stage_output(destination, "design_revision_" + stage, audit)
+        adjudication = reviewed
+        final_checks = {row["control_id"]: row for row in reviewed["control_checks"]}
+        target_review = next(row for row in reviewed["candidates"] if row["hypothesis_id"] == target_id)
+        carry(target_review["missing_controls"])
+        if (target_review["decision"] in ("reject", "needs_new_data")
+                or any(row["status"] == "needs_new_data" for row in final_checks.values())
+                or any(row["handling"] == "requires_new_data" for row in target_review.get("risk_responses", []))):
+            break
+        if (not target_review["missing_controls"] and len(final_checks) == len(controls)
+                and all(row["status"] == "resolved" for row in final_checks.values())):
+            break
+    if not blocks:
+        for control in controls:
+            check = final_checks.get(control["id"])
+            if not check or check["status"] != "resolved":
+                blocks.append(f"design control {control['id']} remains "
+                              f"{check['status'] if check else 'unreviewed'}: {control['text']}")
+    return hypotheses, adjudication, revisions, blocks
 
 
 def _continue_round(project, destination, config, context, retrieval, history, packet, packet_path,
@@ -1577,9 +1845,13 @@ def _continue_round(project, destination, config, context, retrieval, history, p
                         "stop_reason": outputs["proposer"]["abstain_reason"]}
     validate_adjudication(adjudication, hypotheses)
     save_stage_output(destination, "adjudication", adjudication)
+    hypotheses, adjudication, design_revisions, blocks = revise_design(
+        client, destination, config, context, outputs, hypotheses, adjudication, source_ids)
+    # Only this final draft is frozen for implementation. The original proposer
+    # and adjudication files remain separate, immutable checkpoints.
+    outputs = {**outputs, "proposer": {**outputs["proposer"], "hypotheses": hypotheses}}
     selected_id = adjudication["next_experiment"]
     selected = next((h for h in hypotheses if h["id"] == selected_id), None)
-    blocks = []
     selected_review = next((c for c in adjudication["candidates"] if selected
                             and c["hypothesis_id"] == selected["id"]), {})
     responses = {r["risk_id"]: r for r in selected_review.get("risk_responses", [])}
@@ -1639,7 +1911,8 @@ def _continue_round(project, destination, config, context, retrieval, history, p
               "image_derived_graphs": require_graph_binding,
               "measurement_audit_with_uncertain_images": bool(measurement_audit and packet),
               "protocol_sha256": digest(selected) if selected else None,
-              "retry_of_launch_failures": retry_of if not blocks else []}
+              "retry_of_launch_failures": retry_of if not blocks else [],
+              "adjudication": adjudication, "design_revisions": design_revisions}
     write_new(destination / "round.json", record)
     if selected and not blocks:
         mapping = source_claim_mapping(project, retrieval)
@@ -1710,7 +1983,11 @@ def execution_prompt(record, outputs, mapping=None):
               "reference. Report missing data and negative or inconclusive outcomes. "
               "Retain all trials in the ledger; do not tune across holdout results.\n"
             + "\nRequired adversarial audit:\n" + canonical(outputs["skeptic"])
-            + "\nMeasurement audit:\n" + canonical(outputs["measurement_auditor"]))
+            + "\nMeasurement audit:\n" + canonical(outputs["measurement_auditor"])
+            + ("\nFinal design-control review (implement the registered procedures, not a promised outcome):\n"
+               + canonical({"controls": record["design_revisions"][-1]["controls"],
+                            "adjudication": record["adjudication"]})
+               if record.get("design_revisions") else ""))
 
 
 def check_binding(spec, record):
@@ -2115,6 +2392,7 @@ temperature = 0.2
 
 [research]
 image_derived_graphs = true
+max_design_revisions = 1  # bounded draft amendment before protocol freeze; 0 disables
 '''
 
 PROFILE_TEMPLATE = '''[problem]

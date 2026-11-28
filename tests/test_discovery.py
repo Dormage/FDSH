@@ -398,8 +398,11 @@ class TestImageEvidence(unittest.TestCase):
                                   capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def run_fixture_round(self, state, packet_path, url, *, execute=False):
+    def run_fixture_round(self, state, packet_path, url, *, execute=False, max_design_revisions=None):
         cfg = config(self.project, url)
+        if max_design_revisions is not None:
+            with cfg.open("a") as handle:
+                handle.write(f"max_design_revisions = {max_design_revisions}\n")
         env = {"FDSH_TEST_KEY": "fixture-secret-do-not-log"}
         if execute:
             agent, programs = computation_agent(self.root)
@@ -531,7 +534,7 @@ class TestImageEvidence(unittest.TestCase):
                     state.hypothesis["uses_images"] = False
                 with endpoint(state) as url, patch.object(discovery, "execute_in_lab") as execute:
                     destination = self.run_fixture_round(state, None if case == "missing_images" else packet_path,
-                                                         url, execute=True)
+                                                         url, execute=True, max_design_revisions=0)
                     execute.assert_not_called()
                 row = discovery.read_json(destination / "round.json")
                 self.assertEqual(row["status"], "needs_revision_or_data")
