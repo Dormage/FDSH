@@ -221,12 +221,38 @@ class TestEvidenceMode(unittest.TestCase):
 
 
 class TestNovelty(unittest.TestCase):
-    def test_queries_without_a_search_tool_are_unsupported(self):
+    def test_required_queries_without_a_search_tool_are_unsupported(self):
         lab.gate_claim.has_web = False
+        prof = {**profile(), "novelty": "require"}
         problems, f = lab.gate_claim(
-            spec_of(novelty={"queries": ["some query"]}), facts(), profile(), [])
+            spec_of(novelty={"queries": ["some query"]}), facts(), prof, [])
         self.assertEqual(f["novelty_status"], "unsupported")
         self.assertTrue(any("gate/novelty" in p for p in problems))
+
+    def test_record_mode_keeps_offline_queries_unverified_without_claiming_a_search(self):
+        lab.gate_claim.has_web = False
+        queries = ["an unexecuted query", "another unexecuted query"]
+        problems, facts_out = lab.gate_claim(
+            spec_of(novelty={"verdict": "no_match", "queries": queries}), facts(), profile(), [])
+        self.assertEqual(problems, [])
+        self.assertEqual(facts_out["novelty_status"], "unverified_offline_report")
+        self.assertEqual(facts_out["novelty_scope"], "unverified_offline_report")
+        self.assertEqual(facts_out["novelty_queries"], 0)
+        self.assertEqual(facts_out["novelty_unverified_queries"], queries)
+        self.assertIsNone(facts_out["novelty_verdict"])
+        self.assertEqual(facts_out["novelty_reported_verdict"], "no_match")
+        self.assertIn("unverified", facts_out["novelty_warning"])
+
+    def test_record_mode_does_not_relax_known_claim_or_malformed_source_gates(self):
+        lab.gate_claim.has_web = False
+        for payload, expected in (
+            ({"verdict": "already_tested", "queries": ["not executed"]}, "already_tested"),
+            ({"verdict": "related", "queries": ["not executed"],
+              "sources": [{"url": "https://example.org"}]}, "url and a quote"),
+        ):
+            with self.subTest(payload=payload):
+                problems, _ = lab.gate_claim(spec_of(novelty=payload), facts(), profile(), [])
+                self.assertTrue(any(expected in problem for problem in problems))
 
     def test_recorded_searches_are_reported_not_scored(self):
         lab.gate_claim.has_web = True

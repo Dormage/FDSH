@@ -18,26 +18,28 @@ error message to 86,400 seconds while leaving its condition at 7,200. Keep a
 record of that patch before taking the updated branch. The runtime condition and
 message must agree; increasing a message alone cannot change a budget.
 
-The discovery and prompt-transport PRs have been merged. The current follow-up
-branch is `fix/revise-missing-controls`, based on `main`; it adds bounded design
-revision and a separate DSH diagnostic. Fetching an older research or transport
-branch is insufficient for this follow-up. For the paths in the handoff, when
+The discovery, prompt-transport and design-revision PRs have been merged. The
+current follow-up branch is `fix/implementation-feedback`, based on `main`; it
+adds input-contract inspection, bounded code revision and transport recovery.
+The later handoff also reports uncommitted changes to `lab`. Preserve the actual
+diff; its prose description is not a review of those exact bytes. For the paths
+in the handoff, when
 creating the new local branch for the first time:
 
 ```bash
 harness_dir=/home/dormage/Documents/Research/FDSH-work
 study_dir=/home/dormage/Documents/Research/FungiDSH/study
 git -C "$harness_dir" status --short
-git -C "$harness_dir" diff -- discovery.py
-git -C "$harness_dir" stash push -m "Preserve local discovery budget patch before recovery update" -- discovery.py
-git -C "$harness_dir" fetch origin main fix/revise-missing-controls
-git -C "$harness_dir" switch --create fix/revise-missing-controls \
-  --track origin/fix/revise-missing-controls
+git -C "$harness_dir" diff -- lab discovery.py
+git -C "$harness_dir" stash push -m "Preserve local harness changes before recovery update" -- lab discovery.py
+git -C "$harness_dir" fetch origin main fix/implementation-feedback
+git -C "$harness_dir" switch --create fix/implementation-feedback \
+  --track origin/fix/implementation-feedback
 ```
 
 This preserves the reported edit in Git's stash and switches the existing
 worktree to the follow-up branch; the prior branch remains available. Do not
-reapply the old bounds patch. If the new branch already exists, use its worktree
+blindly reapply the old patch over these tested replacements. If the new branch already exists, use its worktree
 and update it with a normal fast-forward. If Git refuses a switch or update,
 inspect the local changes or divergence; do not force it or discard other work.
 No bootstrap, unzip or replacement of the study is needed, and existing round
@@ -56,21 +58,29 @@ api_key_env = "DEEPSEEKV4_API_KEY"
 max_parallel = 3
 timeout_s = 900
 max_tokens = 32768
+max_tokens_limit = 32768
 temperature = 0.2
 schema_retries = 2
+http_retries = 2
 
 [research]
 image_derived_graphs = true
 max_design_revisions = 1
+max_implementation_revisions = 1
+# data_contract = "data_contract.json"
 ```
 
 These endpoint values come from the operator's configuration. The repository
 does not certify the endpoint's availability or model identity. Keep secrets in
 the named environment variable; never place a key in the TOML file or a run log.
 
-The maximum accepted completion budget remains 32,768 tokens. The reported
-32,768-token proposal completed, while the larger-budget request timed out; that
-evidence supports first increasing the HTTP timeout rather than removing bounds.
+The default completion budget and operator ceiling remain 32,768 tokens. A
+larger deployment budget now requires an explicit `max_tokens_limit`, no higher
+than the harness's 196,608 ceiling, and `max_tokens` must not exceed that value.
+For example, if the served deployment supports the limit reported in the later
+handoff, `max_tokens_limit = 196608` permits `max_tokens = 131072`. This is an
+operator-declared bound, not automatic discovery or independent verification of
+the server's output capacity. Keep it within the actual deployment's limits.
 The server may count reasoning and visible output against one token budget.
 Raising `max_tokens` cannot repair a missing field or missing candidate, and a
 longer timeout cannot repair a truncated response. A schema repair is a separate
@@ -81,6 +91,23 @@ The per-experiment `execution_parameters.runtime_seconds` remains an integer in
 request a different study design. The harness must not silently shorten a
 registered simulation or accept a budget that it cannot enforce. `--timeout`
 controls DSH authoring work; `model.timeout_s` controls endpoint reads.
+
+### Transient HTTP responses
+
+`http_retries` accepts 0–2 and defaults to 2: at most three transport attempts per
+logical request for HTTP 429, 500, 502 or 503. Backoff starts at one then two
+seconds and respects a longer `Retry-After` up to 30 seconds. A longer requested
+delay stops for operator recovery instead of sleeping indefinitely. Each
+transport attempt has a separate durable receipt; it does not masquerade as a
+schema repair or a model response.
+
+HTTP 504, read timeouts, other ambiguous transport failures, permanent errors,
+refusals and truncated answers are not automatically retried. A timeout can
+leave backend work running. Even an explicit gateway failure does not prove
+that upstream work stopped: bounded retries retain one client slot but are not
+an exactly-once backend/billing guarantee. Set `http_retries = 0` if the gateway
+cannot safely tolerate duplicate inference. No scientific computation is
+automatically repeated by this transport policy.
 
 ## Recover from an oversized DSH prompt (`E2BIG`)
 
@@ -271,6 +298,59 @@ It supplies no study data and creates no scientific attempt. A pass checks
 launch and tool writing; it does not validate vision, fungal analysis or the
 whole execution pipeline. See [DSH diagnostic details](DSH_PROBE.md).
 
+## Recover from implementation review and contradictory inputs
+
+The later handoff describes three rounds that reached DSH but stopped at
+implementation review, before numerical execution. Their observed failure mode
+is different from `E2BIG`: generation and review ran, but no scientific verdict
+was produced.
+
+First inspect the actual input contract. The reported all-false `active` field
+cannot satisfy `active == true`; the report's proposed temporal interpretation
+and replacement graph definitions remain unverified. Width coverage requires
+the correct graph-to-width ID join and a named eligible-edge denominator.
+Preserve an 80% requirement if that is what the protocol froze; do not change
+the cutoff solely to let the code run. See
+[input-contract inspection](DATA_CONTRACT.md) and the
+[review of the handoff](../research/IMPLEMENTATION_HANDOFF_REVIEW.md).
+
+New rounds can repair a code implementation once by default, controlled by
+`[research].max_implementation_revisions` (0–2). A `revise` decision with no
+explicit protocol/data blocker leads to a fresh DSH proposal and three fresh
+reviews. It supplies the previous source, verifier, specification and reviews
+as hash-bound files in `revision_context/`, not large prompt arguments.
+The old proposal remains unchanged. All experiment-specification fields except
+code/verifier paths must remain unchanged, and carried findings must be
+explicitly reassessed against current source excerpts. An unchanged program is
+not submitted again merely to obtain a favorable vote.
+
+`reject`, an explicit protocol/data contradiction, remaining findings after the
+budget, or changed scientific commitments stop without adoption or numerical
+execution. New concrete correctness problems may still be raised; a checklist
+is not a reason to ignore a bug. The full history appears in
+`execution.json.implementation_history`, indexed `implementation_review_*.json`
+files and preserved proposal directories. Completed old rounds are not reopened
+or rewritten by this feature.
+
+### Offline novelty reports
+
+With `novelty = "record"`, query strings from a profile without web access are
+retained as unverified declarations and warned about. They do not receive
+credit as executed searches or a supported `no_match`; the credited verdict is
+unset. A separate actual local-corpus check can still be `corpus_checked`.
+`novelty = "require"` remains strict, and the published-claim and malformed-source
+gates remain. Do not silently convert invented web searches into evidence.
+
+### Surviving lock files
+
+Both tools use kernel `flock`. A lock pathname normally remains after the
+process releases ownership or exits. Do not delete it on the basis of stale PID
+text: unlinking a live locked inode can allow a second writer to acquire a new
+inode with the same name. A genuine contention message means some process still
+holds the lock (possibly a child); inspect and stop or wait for the actual
+holder. The code now removes the earlier unsafe deletion advice and has real
+subprocess-death regression tests.
+
 ## How the three inference slots are used
 
 The runner uses three concurrent roles at two points in an executable cycle:
@@ -282,6 +362,8 @@ The runner uses three concurrent roles at two points in an executable cycle:
    writes the implementation and verifier while holding one reserved slot.
 3. Three fresh contexts review the generated source concurrently, focusing on
    protocol fidelity, algorithm correctness and verifier/statistical validity.
+   An eligible code revision adds one DSH authoring session and three fresh
+   source reviews, within the frozen implementation-revision budget.
 4. If all three reviews complete without a blocking issue, `lab` runs the
    numerical experiment. A subsequent interpretation call reads its recorded
    outcome and proposes the next informative step.
@@ -292,11 +374,14 @@ started clients do not participate in the runner's file-lock pool. Adjudication
 and interpretation follow their inputs, so they do not start while those inputs
 are still being produced.
 
-A full cycle without a design amendment has eight direct calls before schema
+A full cycle without a design amendment or code revision has eight direct calls before schema
 repairs: three initial roles, one adjudicator, three source reviewers and one
 interpreter. Each completed design amendment adds two direct calls, with one
-pair allowed by default. DSH authoring adds its own bounded model/tool turns,
-and `schema_retries` adds up to two calls per structured role. These are expected
+pair allowed by default. Each code revision adds three direct review calls and
+another bounded DSH authoring session, with one revision allowed by default.
+DSH authoring adds its own bounded model/tool turns,
+`schema_retries` adds up to two calls per structured role, and transient HTTP
+responses have the separate transport-attempt budget. These are expected
 call counts, not a promise that every cycle
 will reach execution: a single reviewer's concrete blocking issue or veto stops
 adoption. The harness cannot overrule it with two favorable votes. These roles
@@ -436,7 +521,7 @@ records are missing or inconsistent, preserve the directory and start a new
 round; do not edit the old transcripts to make them pass.
 
 `resume` allows operational changes to `timeout_s`, `max_tokens`,
-`schema_retries`, `max_parallel` and the API-key environment-variable name.
+`max_tokens_limit`, `http_retries`, `schema_retries`, `max_parallel` and the API-key environment-variable name.
 The endpoint, served model name, temperature and image-derived-graph setting stay
 fixed. Each structured role can use at most the configured number of schema
 repairs, never more than two across its recorded history. Repeatedly invoking

@@ -49,9 +49,17 @@ critiques remain available, and unresolved controls still stop execution. A
 separate DSH diagnostic can check launch and file writing without approving a
 research hypothesis.
 
+An explicit data contract can profile actual edge fields, selected colony
+membership and width joins before planning. When code fails implementation
+review, one bounded repair can create a fresh proposal and three fresh reviews
+without changing the frozen scientific specification. Contradictory input
+semantics and unmet eligibility requirements remain recorded stops.
+
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
 - [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
 - [Check DSH launch and file writing](docs/workflows/DSH_PROBE.md)
+- [Inspect development data contracts](docs/workflows/DATA_CONTRACT.md)
+- [Review of the implementation-stage handoff](docs/research/IMPLEMENTATION_HANDOFF_REVIEW.md)
 - [Interpreting controls and the corrected example brief](docs/research/CONTROL_REVIEW.md)
 - [21-source fungal network corpus](docs/corpus/fungal_networks/README.md)
 - [Discovery questions and experiment programme](docs/research/README.md)

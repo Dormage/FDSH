@@ -210,6 +210,7 @@ class TestDiscoveryRecovery(unittest.TestCase):
         settings = discovery.read_json(destination / "settings.json")
         settings.pop("schema_retries", None)
         settings.pop("max_design_revisions", None)
+        settings.pop("max_implementation_revisions", None)
         settings.pop("planning_policy", None)
         fixtures.write_json(destination / "settings.json", settings)
         for name in ("inputs.json", "preflight.json"):

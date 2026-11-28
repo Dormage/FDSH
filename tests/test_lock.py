@@ -12,6 +12,7 @@ test the mock.
 
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,43 @@ class TestProjectLock(unittest.TestCase):
         # flock died with it.
         proc = self.run_lab("propose", "--problem", "does v grow with n", ok=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_a_crashed_holder_releases_the_lock_without_deleting_its_file(self):
+        script = (
+            "import runpy, sys, time\n"
+            "from pathlib import Path\n"
+            "namespace = runpy.run_path(sys.argv[1])\n"
+            "namespace['configure_project'](Path(sys.argv[2]))\n"
+            "with namespace['project_lock']():\n"
+            "    print('locked', flush=True)\n"
+            "    time.sleep(60)\n"
+        )
+        process = subprocess.Popen([sys.executable, "-c", script, str(LAB), str(self.root)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        path = self.root / ".lab" / "busy.lock"
+        try:
+            self.assertTrue(select.select([process.stdout], [], [], 5)[0], "holder did not start")
+            self.assertEqual(process.stdout.readline().strip(), "locked")
+            inode = path.stat().st_ino
+            process.kill()
+            process.communicate(timeout=5)
+            self.assertTrue(path.exists())
+            self.assertIn(f"pid {process.pid}", path.read_text())
+            with lab.project_lock():
+                self.assertEqual(path.stat().st_ino, inode)
+                self.assertIn(f"pid {os.getpid()}", path.read_text())
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+
+    def test_stale_pid_text_cannot_override_a_live_kernel_lock(self):
+        with lab.project_lock():
+            (self.root / ".lab" / "busy.lock").write_text("pid 2147483647 since unknown\n")
+            process = self.run_lab("propose", "--problem", "does v grow with n", ok=False)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("another lab process", process.stderr)
+        self.assertIn("Do not delete a locked file", process.stderr)
 
     def test_nesting_the_lock_once_is_not_a_deadlock(self):
         # The loop holds the lock and calls the runner, which also takes it. A naive
