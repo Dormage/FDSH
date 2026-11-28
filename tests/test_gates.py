@@ -189,10 +189,10 @@ class TestEvidenceMode(unittest.TestCase):
     def setUp(self):
         lab.gate_claim.has_web = False
 
-    def test_blind_input_is_confirmatory(self):
+    def test_blind_input_is_not_confirmation(self):
         _, f = lab.gate_claim(spec_of(), facts(total=100, shown=0), profile(), [])
         self.assertEqual(f["mode"], "blind")
-        self.assertTrue(f["confirmatory"])
+        self.assertFalse(f["confirmatory"])
 
     def test_partial_view_is_sampled_and_not_confirmatory(self):
         _, f = lab.gate_claim(spec_of(), facts(total=100, shown=5), profile(), [])
@@ -210,7 +210,7 @@ class TestEvidenceMode(unittest.TestCase):
         # into a data-shaped mode.
         _, f = lab.gate_claim(spec_of(claim(evidence=[])), facts(), profile(), [])
         self.assertEqual(f["mode"], "blind")
-        self.assertTrue(f["confirmatory"])
+        self.assertFalse(f["confirmatory"])
 
     def test_the_mode_does_not_depend_on_the_file_type(self):
         for name in ("table.csv", "corpus.md", "tensor.h5", "notes"):

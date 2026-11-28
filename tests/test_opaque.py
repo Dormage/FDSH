@@ -176,7 +176,7 @@ class TestOpaqueInput(unittest.TestCase):
 
     # ---- the claim
 
-    def test_a_whole_object_claim_about_a_database_runs_and_is_confirmatory(self):
+    def test_a_whole_object_claim_about_a_database_remains_exploratory(self):
         # Proposed blind, with the real sqlite code adopted in place of the stand-in's
         # CSV reader: what is under test is the spine's handling of the file, not the
         # stand-in agent's ability to write SQL.
@@ -191,7 +191,7 @@ class TestOpaqueInput(unittest.TestCase):
         idx = lab.index()
         fin = idx["exp-0001"]["finished"]
         self.assertEqual(fin["status"], "passed")
-        self.assertTrue(fin["confirmatory"])
+        self.assertFalse(fin["confirmatory"])
         self.assertEqual(fin["claim"]["scope"], "whole")
         manifest = json.loads((self.root / ".lab" / "runs" / "exp-0001" / "split.json").read_text())
         self.assertEqual(manifest["files"]["store.sqlite"]["split"], "opaque")

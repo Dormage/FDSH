@@ -51,7 +51,7 @@ class TestNewProblemNeedsNoCode(unittest.TestCase):
             text = text.replace(f'{key} = ', f'{key} = {value} # ')
         (self.root / "problem.toml").write_text(text)
 
-    def test_a_formal_claim_with_no_data_runs_and_is_confirmatory(self):
+    def test_a_formal_claim_runs_without_claiming_independent_confirmation(self):
         self.config()
         l0 = self.root / "l0"
         l0.mkdir()
@@ -134,7 +134,8 @@ class TestNewProblemNeedsNoCode(unittest.TestCase):
         self.assertEqual(report.returncode, 0, report.stderr)
         text = (self.root / "reports" / "report.md").read_text()
         self.assertIn("- attempts: 1", text)
-        self.assertIn("confirmatory, held out: 1", text)
+        self.assertIn("confirmatory, held out: 0", text)
+        self.assertIn("exploratory: 1", text)
         self.assertIn("check kinds: formal", text)
         self.assertIn("comparisons: derivation", text)
 

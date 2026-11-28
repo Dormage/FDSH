@@ -7,6 +7,50 @@ spine decides whether the result counts.
 It exists because agents are good at producing plausible analyses and bad at
 knowing when they have fooled themselves.
 
+## Research discovery campaigns
+
+The companion [`discovery.py`](discovery.py) runs an offline research loop with a
+vision-capable local model and at most three concurrent inference slots:
+
+1. Retrieve relevant evidence from a versioned local corpus.
+2. Generate hypotheses or algorithms while separate contexts audit scientific
+   assumptions and inspect actual raw images, masks and overlays.
+3. Select one experiment, freeze its parameters, decision rule and compute budget,
+   and ask DSH to implement it.
+4. Review the generated implementation against that protocol, execute it through
+   `lab`, and record its numerical verdict and artifacts.
+5. Inspect the result, including declared diagnostic images, and use failures,
+   negative results and open questions to choose the next experiment.
+
+```bash
+python3 discovery.py bootstrap --project /path/to/new-study
+# Add your development data, configure the existing model and DSH endpoint,
+# prepare an image packet, initialize lab and import the supplied corpus.
+# Complete setup is in docs/workflows/DISCOVERY.md.
+python3 discovery.py check --project /path/to/new-study \
+  --packet /path/to/qc-packet/packet.json --execute
+python3 discovery.py campaign --project /path/to/new-study \
+  --question "Which allocation mechanisms make distinguishable predictions?" \
+  --packet /path/to/qc-packet/packet.json --cycles 6 --execute
+```
+
+The workflow can invent and test algorithms, run measurement diagnostics,
+compare mechanistic models, or request new observations. It retains unsuccessful
+attempts and stops on its budget, unresolved inputs or a justified need for new
+data. A model's proposed interpretation never replaces the executor's evidence.
+
+- [Setup and operating guide](docs/workflows/DISCOVERY.md)
+- [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
+- [21-source fungal network corpus](docs/corpus/fungal_networks/README.md)
+- [Discovery questions and experiment programme](docs/research/README.md)
+- [Graph contract and representation checks](docs/research/GRAPH_CONTRACT.md)
+- [Verification model and migration notes](docs/workflows/VERIFICATION.md)
+
+The manuscript used to design this workflow is a description of available data
+and previous questions, not a paper being reviewed. The repository does not
+contain the user's original biological graphs, raw microscopy or a connected
+local model. Included numerical examples and integration tests are synthetic.
+
 ## Why
 
 A proposal is a claim, not a result. `lab` forces every claim into the same
@@ -15,12 +59,13 @@ shape:
 * a **treatment** the agent must construct (not select from pre-computed files),
 * a **baseline** measured under identical conditions,
 * a **decisive statistic** with a pre-declared threshold,
-* a **blind holdout** the proposer never sees,
+* a **declared holdout** when the design has independent observations,
 * **L0 inputs hash-locked**, so a verdict can never be silently re-scored on
   different data.
 
-The gate does not judge whether the hypothesis is interesting. It checks
-whether the experiment is *evaluable*, *blind*, and *decisive*.
+The gate checks the experiment contract and records the basis of its verdict.
+It does not prove the scientific construct, the independence of observations,
+the correctness of an agent-written verifier, or worldwide novelty.
 
 ## Install
 
@@ -30,7 +75,9 @@ cd FDSH
 ./lab --help
 ```
 
-Requires Python 3.11+ (standard library only). Proposing requires a `dsh`
+The harness requires Python 3.11+ (standard library only). Image-packet creation
+additionally uses Pillow. Experiments may use a separately configured, existing
+scientific Python environment; see the operating guide. Proposing requires a `dsh`
 binary on `PATH` and an LLM endpoint:
 
 ```bash
@@ -41,7 +88,7 @@ export DEEPSEEKV4_API_KEY=...        # or the env var your profile reads
 
 ```bash
 # 1. create a problem: a question, an L0 input directory, a split policy
-./lab --project my/project init --l0 my/project/l0 \
+./lab --project my/project init --l0 l0 \
   --question "Does treatment X raise metric M over the frozen baseline?"
 
 # 2. verify the profile and that L0 is unchanged
@@ -61,9 +108,10 @@ export DEEPSEEKV4_API_KEY=...        # or the env var your profile reads
 Verdicts look like:
 
 ```
-exp-0003  d0  passed  mode blind
+exp-0003  d0  passed  mode full
   decisive: mean_treatment-mean_baseline=0.0466 (threshold=0.0, n=52)
-  holdout: honoured — evaluated on holdout
+  standing: exploratory
+  limits: verifier_not_independently_pinned
 ```
 
 ## Layout
@@ -76,10 +124,19 @@ l0/                   frozen inputs (hash-locked, immutable)
 experiments/<slug>/   adopted experiment (edited by humans, re-runnable)
 ```
 
-`derive.py` builds the treatment artifact. `verify.py` receives the artifact on
-stdin, re-fits the claim on L0 using only visible rows, and returns the
-decisive statistic on the held-out rows. Neither may read the holdout rows at
-propose time.
+`derive.py` builds the treatment artifact. `verify.py` receives a JSON payload
+on stdin and recomputes the registered comparison. When a valid held-out split
+exists, the checker evaluates it. The spine snapshots the code, protocol and
+runtime before execution, validates verdict types and any fixed decision rule,
+and records drift, failures and holdout use.
+
+An agent-written checker gives an **exploratory, agent-reported** result. Trusted
+confirmation additionally requires a separately reviewed checker pinned in the
+project profile, a complete first-use holdout, and unchanged protocol and data.
+Neither a blind prompt nor a reused holdout is independent confirmation. The
+same-user Python/DSH execution is not an operating-system isolation boundary;
+genuinely inaccessible confirmation data require separate permissions or an
+external evaluation service.
 
 ## The split
 
@@ -91,20 +148,28 @@ holdout = 0.25          # fraction reserved for the verifier
 salt    = "v1"          # change to re-split
 ```
 
-The proposer sees `holdout = 0.25` worth of data removed; the verifier sees
-everything. Verdicts record the input digest they ran on, so changing L0 or the
-salt starts a new verdict instead of rewriting an old one.
+For supported row tables, the proposer receives the declared visible portion;
+the verifier receives the held-out directory. Use `key = "plate_id"` to keep
+known biological clusters together across tables. If a table lacks the key,
+the fallback is recorded and that evidence cannot establish confirmation.
+Multiline CSV records require preprocessing into a supported format.
+JSON graph objects and opaque images are whole objects, not rows to shuffle.
+
+Verdicts record the input digest. Changing the salt or re-splitting previously
+explored data does not create new independent evidence. The fungal starter
+profile therefore defaults to **no holdout** for retrospective exploration.
 
 ## What it is not
 
 * Not a benchmark harness — it does not know your metric; you supply it.
 * Not a proof system — it checks experimental hygiene, not correctness of the
   construct. An agent can still design a vacuous experiment that passes.
-* Not a scheduler — `loop` is a loop; run it from `cron`, `systemd`, or a
+* Not a service scheduler — `loop` and `discovery.py campaign` are bounded loops; run them from `cron`, `systemd`, or a
   container if it must outlive your shell.
 
 ## Status
 
 Used in practice for a memory-model benchmark (LongMemEval, 500 questions,
-frozen comparator) and for image-derived graph analysis. Small on purpose:
-~5k lines, no dependencies, no database.
+frozen comparator) and for image-derived graph analysis. The general experiment
+spine stays independent of discipline; fungal evidence and measurement tools
+live in the corpus, research documents and companion modules.
