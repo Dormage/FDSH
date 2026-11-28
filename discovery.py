@@ -152,6 +152,127 @@ def append_event(project, event):
         os.fsync(handle.fileno())
 
 
+def launch_retry_evidence(project, round_dir, record):
+    """Prove a launch-only failure; missing results alone never authorize a retry.
+
+    Old E2BIG failures ended before proposal_finished. New launch failures have
+    an explicit agent_started=False receipt. Both need current ledger evidence,
+    exact frozen-task linkage, and no contradictory adoption or execution.
+    """
+    try:
+        project, round_dir = Path(project).resolve(), Path(round_dir).resolve()
+        rid, selected = record["round"], record["selected_hypothesis"]
+        if (round_dir.parent != project / ".discovery" / "rounds"
+                or round_dir.name != rid or not isinstance(selected, dict)
+                or digest(selected) != record["protocol_sha256"]):
+            return None
+        locked = read_json(project / ".lab" / "l0.lock")
+        if (not isinstance(locked, dict) or not isinstance(locked.get("files"), dict)
+                or not isinstance(locked.get("l0"), str) or not locked["l0"]):
+            return None
+        ledger = project / ".lab" / "ledger.jsonl"
+        raw = ledger.read_text(encoding="utf-8")
+        events, previous, sealed = [], "", False
+        for line in (line for line in raw.splitlines() if line.strip()):
+            event = json.loads(line)
+            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+                return None
+            if "seq" in event or "prev" in event:
+                if (type(event.get("seq")) is not int or event["seq"] != len(events) + 1
+                        or event.get("prev") != previous):
+                    return None
+                sealed = True
+            elif sealed:
+                return None
+            previous = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            events.append(event)
+        if not events:
+            return None
+
+        question = (round_dir / "lab_question.txt").read_text(encoding="utf-8")
+        binding = ("\n[protocol]\n"
+                   + f'round = "{rid}"\n'
+                   + f'hypothesis_id = "{selected["id"]}"\n'
+                   + f'sha256 = "{record["protocol_sha256"]}"\n'
+                   + "spec_json = " + json.dumps(canonical(selected), ensure_ascii=False) + "\n")
+        if binding not in question:
+            return None
+        starts = [event for event in events if event["event"] == "proposal_started"
+                  and event.get("problem") == question]
+        if len(starts) != 1:
+            return None
+        pid = starts[0].get("proposal")
+        if not isinstance(pid, str) or not re.fullmatch(r"p[0-9]+", pid):
+            return None
+        if sum(event["event"] == "proposal_started" and event.get("proposal") == pid
+               for event in events) != 1:
+            return None
+        proposal_dir = project / ".lab" / "proposals" / pid
+        name = "discovery-" + rid
+        experiment_path = "experiments/" + name
+        if ((project / experiment_path).exists()
+                or any((round_dir / file).exists() for file in (
+                    "lab-adopt.json", "lab-run.json", "implementation_review.json"))
+                or any((proposal_dir / file).exists() for file in (
+                    "experiment.toml", "derive.py", "verify.py"))):
+            return None
+        for event in events:
+            if event["event"] == "proposal_adopted" and (
+                    event.get("proposal") == pid or event.get("name") == name):
+                return None
+            if event["event"] in ("attempt_started", "attempt_finished") and (
+                    event.get("experiment_path") == experiment_path
+                    or (event.get("claim") or {}).get("proposal") == pid):
+                return None
+        # Adoption copies files before appending its event. A partial adoption
+        # under a different name also contradicts the launch-only explanation.
+        for path in (project / "experiments").glob("*/provenance.json"):
+            if read_json(path).get("proposal") == pid:
+                return None
+        execution_path = round_dir / "execution.json"
+        if execution_path.exists():
+            execution = read_json(execution_path)
+            if (execution.get("tested") is not False or execution.get("attempt")
+                    or execution.get("verdict") or execution.get("status") != "invalid"
+                    or execution.get("proposal") != pid):
+                return None
+
+        finishes = [event for event in events if event["event"] == "proposal_finished"
+                    and event.get("proposal") == pid]
+        if len(finishes) > 1:
+            return None
+        finished = finishes[0] if finishes else {}
+        if finished and events.index(finished) < events.index(starts[0]):
+            return None
+        launch = finished.get("launch_error") or {}
+        if (finished.get("status") == "invalid" and finished.get("agent_exit") not in (None, 0)
+                and isinstance(launch, dict) and launch.get("agent_started") is False
+                and isinstance(launch.get("message"), str) and launch["message"]
+                and not finished.get("files")):
+            kind, proof = "structured_agent_launch_failure", ledger
+        else:
+            # Match the old harness's own pre-exec error, not an E2BIG string
+            # emitted by an already-running agent or experiment.
+            log = round_dir / "lab-propose.json"
+            failure = read_json(log)
+            stderr = failure.get("stderr", "")
+            if (failure.get("args", [None])[0] != "propose"
+                    or type(failure.get("returncode")) is not int or failure["returncode"] == 0
+                    or not isinstance(stderr, str) or "could not run the agent (" not in stderr
+                    or not any(token in stderr for token in ("E2BIG", "[Errno 7]", "Argument list too long"))
+                    or finished.get("status") not in (None, "interrupted")
+                    or finished.get("files") or (proposal_dir / "agent.log").exists()):
+                return None
+            kind, proof = "legacy_e2big", log
+        return {"kind": kind, "round": rid, "proposal": pid,
+                "protocol_sha256": record["protocol_sha256"],
+                "ledger_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                "proof_file": proof.relative_to(project).as_posix(),
+                "proof_sha256": file_hash(proof)}
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
 def research_history(project):
     """Bring unsuccessful questions back too; never feed only positive results."""
     history = []
@@ -160,15 +281,20 @@ def research_history(project):
         execution = path.parent / "execution.json"
         result = read_json(execution) if execution.exists() else {}
         postmortem = path.parent / "postmortem.json"
-        history.append({"round": row["round"], "hypotheses": row["hypotheses"],
-                        "selected_hypothesis": row.get("selected_hypothesis"),
-                        "status": row["status"], "blocking_reasons": row["blocking_reasons"],
-                        "brief_sha256": row["brief_sha256"],
-                        "corpus_sha256": row["corpus_sha256"],
-                        "protocol_sha256": row["protocol_sha256"],
-                        "execution_status": result.get("status", "not_tested"),
-                        "result": result.get("verdict", {}).get("result"),
-                        "postmortem": read_json(postmortem) if postmortem.exists() else None})
+        retry = launch_retry_evidence(project, path.parent, row)
+        entry = {"round": row["round"], "hypotheses": row["hypotheses"],
+                 "selected_hypothesis": row.get("selected_hypothesis"),
+                 "status": row["status"], "blocking_reasons": row["blocking_reasons"],
+                 "brief_sha256": row["brief_sha256"],
+                 "corpus_sha256": row["corpus_sha256"],
+                 "protocol_sha256": row["protocol_sha256"],
+                 "execution_status": result.get("status", "not_tested"),
+                 "result": result.get("verdict", {}).get("result"),
+                 "postmortem": read_json(postmortem) if postmortem.exists() else None,
+                 "retryable_launch_failure": retry is not None}
+        if retry is not None:
+            entry["launch_retry_evidence"] = retry
+        history.append(entry)
     return history
 
 
@@ -186,7 +312,10 @@ def history_context(history):
                        "hypotheses": [{key: hyp.get(key) for key in (
                            "id", "purpose", "statement", "primary_outcome", "baseline", "decision")}
                                       for hyp in row["hypotheses"]],
-                       "result": row.get("result"), "postmortem": row.get("postmortem")})
+                       "result": row.get("result"), "postmortem": row.get("postmortem"),
+                       **({"retryable_launch_failure": True,
+                           "launch_retry_evidence": row["launch_retry_evidence"]}
+                          if row.get("retryable_launch_failure") and row.get("launch_retry_evidence") else {})})
     # Extremely verbose model answers cannot grow the next prompt without bound.
     while recent and len(canonical(recent)) > 50000:
         recent.pop(0)
@@ -1484,12 +1613,20 @@ def _continue_round(project, destination, config, context, retrieval, history, p
                 if not {"raw", "mask", "overlay"} <= kinds:
                     blocks.append(f"sample {sid} lacks aligned raw, mask or graph overlay")
     # A resumed context remains frozen, but other rounds may have completed in
-    # the meantime. The current census must still veto duplicate trials.
+    # the meantime. Only fresh disk evidence can exempt a launch-only failure;
+    # a saved exemption must never survive a subsequent adoption or attempt.
     current_history = research_history(project)
-    if selected and any(past.get("protocol_sha256") == digest(selected)
+    merged_history = {past["round"]: {**past, "retryable_launch_failure": False,
+                                      "launch_retry_evidence": None} for past in history}
+    merged_history.update({past["round"]: past for past in current_history})
+    matching_history = [past for past in merged_history.values() if selected
+                        and past.get("protocol_sha256") == digest(selected)
                         and past.get("brief_sha256") == file_hash(destination / "brief.md")
-                        and past.get("corpus_sha256") == retrieval["corpus_sha256"]
-                        for past in history + current_history):
+                        and past.get("corpus_sha256") == retrieval["corpus_sha256"]]
+    retry_of = sorted(past["round"] for past in matching_history
+                      if past.get("retryable_launch_failure") is True
+                      and past.get("launch_retry_evidence"))
+    if any(past["round"] not in retry_of for past in matching_history):
         blocks.append("identical hypothesis and context already recorded; do not recycle a trial")
     record = {"schema_version": 1, "round": rid, "created_at": stamp(),
               "status": "candidate_not_tested" if selected and not blocks else "needs_revision_or_data",
@@ -1501,7 +1638,8 @@ def _continue_round(project, destination, config, context, retrieval, history, p
               "packet_sha256": file_hash(packet_path) if packet_path else None,
               "image_derived_graphs": require_graph_binding,
               "measurement_audit_with_uncertain_images": bool(measurement_audit and packet),
-              "protocol_sha256": digest(selected) if selected else None}
+              "protocol_sha256": digest(selected) if selected else None,
+              "retry_of_launch_failures": retry_of if not blocks else []}
     write_new(destination / "round.json", record)
     if selected and not blocks:
         mapping = source_claim_mapping(project, retrieval)
@@ -1663,7 +1801,7 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None):
     with endpoint_slot(client.config):
         # Configure the DSH profile to make one inference at a time inside this
         # reserved slot; the companion never launches a DSH subagent swarm.
-        invoke("propose", ["propose", "--problem", (Path(destination) / "lab_question.txt").read_text(),
+        invoke("propose", ["propose", "--problem-file", str(Path(destination) / "lab_question.txt"),
                             "--profile", profile, "--timeout", str(timeout), "--exposure", "full"])
     finished = [e for e in events() if e.get("event") == "proposal_finished" and e.get("proposal") not in before]
     if len(finished) != 1:

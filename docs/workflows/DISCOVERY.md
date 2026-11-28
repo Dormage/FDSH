@@ -35,6 +35,11 @@ must complete and find the implementation aligned; a concrete blocking issue
 from any reviewer stops adoption. The harness does not use a majority vote to
 erase that issue.
 
+The DSH handoff uses stdin and a 96 KiB UTF-8 prompt budget; discovery supplies
+the frozen task to `lab` through `--problem-file`. Bounded excerpts point to the
+permitted input view and supporting context, with sizes and hashes recorded in
+`prompt_budget.json`. Exposure remains unchanged. See [oversized prompt recovery](RECOVERY.md#recover-from-an-oversized-dsh-prompt-e2big).
+
 An implementation that passes these checks is adopted and executed through
 `lab`. A failed test stays in the record. A crash is an implementation failure,
 not a scientific rejection. The result interpreter sees the recorded verdict,

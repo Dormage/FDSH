@@ -39,6 +39,10 @@ compare mechanistic models, or request new observations. It retains unsuccessful
 attempts and stops on its budget, unresolved inputs or a justified need for new
 data. A model's proposed interpretation never replaces the executor's evidence.
 
+DSH tasks are sent through stdin with bounded prompt excerpts; complete permitted
+inputs remain available to its tools. Large datasets do not need to fit in a
+command-line argument. See the recovery guide for the `E2BIG` migration.
+
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
 - [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
 - [21-source fungal network corpus](docs/corpus/fungal_networks/README.md)

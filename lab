@@ -44,6 +44,7 @@ Layout created under the project root:
 import argparse
 import contextlib
 import csv
+import errno
 import io
 import fcntl
 import hashlib
@@ -54,9 +55,11 @@ import operator
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -961,53 +964,96 @@ def materialize_split(lock: dict, split: dict, visible_dir: Path,
             "scope": "rows" if need_rows else "whole"}
 
 
-def disclose(lock: dict, exposure: str, sample_rows: int, split: dict = None,
-             profile: dict = None, view: Path = None) -> tuple:
-    """Render the data section of the prompt and the disclosure facts.
+DISCLOSURE_MAX_BYTES = 24 * 1024
+DISCLOSURE_FILE_MAX_BYTES = 4 * 1024
+DISCLOSURE_RECORD_MAX_BYTES = 1024
 
-    These adapters describe how a file can be shown, not how a claim is judged.
-    The holdout is never rendered at any exposure: the one thing the proposer
-    cannot do is read the rows its claim will be tested on. Corpus files are not
-    rendered either, and not for a reason about splits: they are quoted in the
-    prior-art table, where every line is attributed, and pasting 200,000
-    characters of literature into the prompt would bury the data under it.
+
+def _disclosure_bytes(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def disclose(lock: dict, exposure: str, sample_rows: int, split: dict = None,
+             profile: dict = None, view: Path = None,
+             max_bytes: int = DISCLOSURE_MAX_BYTES) -> tuple:
+    """Render bounded excerpts while retaining complete disclosure facts.
+
+    Prompt presentation does not change accessible data. A full tool view still
+    contains every visible row, and ``reachable`` records that exposure even if
+    no row from a particular file fits in the prompt. No holdout, corpus content
+    or opaque object is included here. Data records are either printed whole or
+    omitted; clipping a value must never manufacture an apparent measurement.
     """
+    if type(max_bytes) is not int or max_bytes < 1024:
+        die("disclosure max_bytes must be an integer of at least 1024")
     split = split or DEFAULT_SPLIT
     l0 = ROOT / lock["l0"]
-    paths = sorted(l0 / rel for rel in lock["files"])
+    # Give schema-bearing readable inputs their bounded orientation before a
+    # large opaque-image inventory consumes the display budget. Selection is
+    # deterministic by file type and path, never by a measured outcome.
+    paths = sorted((l0 / rel for rel in lock["files"]), key=lambda path: (
+        2 if is_corpus(path.relative_to(l0).as_posix(), profile) else
+        1 if _kind(path) == "opaque" else 0, path.relative_to(l0).as_posix()))
     readable = bool(view is not None) and any(
         _kind(l0 / rel) != "opaque" and not is_corpus(rel, profile)
         for rel in lock["files"] if (l0 / rel).is_file())
     if view is not None and not readable:
-        out = ["The input is a binary file, so no readable copy of it is provided: it",
-               "cannot be sampled, and handing you the file would make a claim about it",
-               "sighted while looking blind. Its structure is below, and the code you",
-               "write may read the real file.",
-               ""]
+        intro = ("The inputs are opaque objects: no readable copy is provided. Their "
+                 "structure may be described below; the code you write may read the real "
+                 "files at execution. No object content is pasted into this prompt.")
+    elif view is not None and exposure == "full":
+        intro = (f"A readable copy of the full visible side is at {view}. "
+                 "Use your tools there when needed. It contains all accessible visible rows, "
+                 "including rows omitted from these bounded excerpts, and no held-out rows. "
+                 "All accessible rows count as exposure; shorter excerpts do not make the "
+                 "experiment blind.")
     elif view is not None:
-        out = [f"A readable copy of the input is at {view}.",
-               "Read it with your tools if you need to; it is read-only, and it is the",
-               "only data on this machine that is yours to read. It holds the rows shown",
-               "below and nothing else: not the rest of the visible side, and none of the",
-               "held-out rows. What you read there counts as data you have seen.", ""]
+        intro = (f"A readable sampled copy is at {view}. It holds at most {sample_rows} "
+                 "visible rows per readable file and no held-out rows. These bounded "
+                 "excerpts may print fewer rows than that copy contains. All rows accessible "
+                 "in the copy count as exposure.")
     else:
-        out = ["No data folder is provided for this problem. What follows is the shape",
-               "of the input: file names, sizes and row counts. No values.", ""]
+        intro = ("No data folder is provided. The disclosure follows the declared exposure; "
+                 "blind exposure shows only names, sizes, counts and headers, with no values.")
+    intro += ("\nThe complete file inventory and disclosure facts are in input_manifest.json. "
+              "This section is a bounded presentation, not the complete inventory.\n")
+    # Reserve a footer even when the last file's record exhausts the budget.
+    footer_reserve = 384
+    if _disclosure_bytes(intro) > max_bytes - footer_reserve:
+        die("disclosure byte budget is too small for its view path and exposure notice")
+    out = [intro]
+    used = _disclosure_bytes(intro)
     facts = {}
+    omitted_files = omitted_previews = 0
+
+    def add_block(lines):
+        nonlocal used
+        block = "\n".join(lines)
+        amount = 1 + _disclosure_bytes(block)
+        if amount > max_bytes - footer_reserve - used:
+            return False
+        out.append(block)
+        used += amount
+        return True
+
     for path in paths:
         rel = path.relative_to(l0).as_posix()
         size = path.stat().st_size
+        presentation = {"rendered": False, "bytes": 0, "preview_rows_omitted": 0,
+                        "oversize_rows_omitted": 0, "header_omitted": False}
         if is_corpus(rel, profile):
-            out.append(f"- {rel} ({size} bytes) - prior art, not data; quoted in the "
-                       f"prior-art table below")
-            facts[rel] = {"bytes": size, "shown": 0, "total": 0, "kind": "corpus",
-                          "corpus": True}
+            fact = {"bytes": size, "shown": 0, "total": 0, "kind": "corpus",
+                    "corpus": True, "presentation": presentation}
+            block = [f"- {rel} ({size} bytes) - prior art, not data; see the prior-art table"]
+            if _disclosure_bytes(block[0]) <= DISCLOSURE_FILE_MAX_BYTES and add_block(block):
+                presentation.update(rendered=True, bytes=_disclosure_bytes(block[0]))
+            else:
+                omitted_files += 1
+            facts[rel] = fact
             continue
-        out.append(f"- {rel} ({size} bytes)")
         counts = part_counts(path, rel, split)
-        # What the proposer could have read, as opposed to what the prompt
-        # rendered. An agent with a shell reads the folder it was given, so the
-        # folder decides, and the gate uses this number rather than the excerpt.
+        # The readable copy determines accessible exposure, independently of
+        # the prompt's byte budget. These counts remain available for ALL files.
         if view is None:
             reachable = 0
         elif exposure == "full":
@@ -1015,61 +1061,93 @@ def disclose(lock: dict, exposure: str, sample_rows: int, split: dict = None,
         else:
             reachable = min(counts["visible"], sample_rows)
         fact = {"bytes": size, "shown": 0, "total": counts["total"],
-                "kind": counts["kind"],
-                "visible": counts["visible"], "holdout": counts["holdout"],
-                "reachable": reachable, "split": counts["split"]}
-        if counts["kind"] == "opaque":
-            out.append("  a binary input: its rows cannot be counted, shown or held out.")
-            out.append("  You are shown its structure, not its contents, so any claim "
-                       "about what is inside it is made blind.")
-            shape = opaque_shape(path)
-            if shape:
-                out.extend(f"  {line}" for line in shape)
-            facts[rel] = fact
-            continue
-        if size > 200_000_000:
-            facts[rel] = fact
-            continue
-        if counts["split"] == "too_small":
-            out.append(f"  {counts['total']} rows, too few to split "
-                       f"(need {MIN_SPLIT_ROWS} each side), so the whole file is visible "
-                       f"and no held-out check is possible here")
-        elif counts["split"] in ("ok", "content (no key column)"):
-            shown_here = {"blind": 0, "sampled": sample_rows,
-                          "full": counts["visible"]}[exposure]
-            shown_here = min(shown_here, counts["visible"])
-            out.append(f"  {counts['total']} rows: {shown_here} of {counts['visible']} "
-                       f"visible rows shown here, {counts['holdout']} held out and never "
-                       f"shown")
-        else:
-            out.append(f"  {counts['total']} rows, no holdout declared")
-        if counts["kind"] == "rows":
-            header = head_of(path, "rows")
-            cols = [c.strip() for c in header.split(",")]
-            if header:
-                out.append(f"  columns: {', '.join(cols)}")
-        # A prompt is not a data transfer. "full" means all of the visible side,
-        # up to a cap, and the coverage the gate reports is what was actually
-        # rendered, not what the flag was called.
-        want = {"blind": 0, "sampled": sample_rows, "full": 2000}[exposure]
-        shown = []
-        if want and counts["visible"]:
-            for body in iter_partition(path, rel, split, "visible",
-                                       counts["split"] in ("ok", "content (no key column)")):
-                if len(shown) >= want:
-                    break
-                shown.append(body)
-        fact["shown"] = len(shown)
-        if shown:
-            out.append("```")
-            if counts["kind"] == "rows":
-                out.append(head_of(path, "rows"))
-            out.extend(shown)
-            if counts["visible"] > len(shown):
-                out.append(f"... {counts['visible'] - len(shown)} more visible rows not shown")
-            out.append("```")
+                "kind": counts["kind"], "visible": counts["visible"],
+                "holdout": counts["holdout"], "reachable": reachable,
+                "split": counts["split"], "presentation": presentation}
         facts[rel] = fact
-    return "\n".join(out), facts
+        want = min(counts["visible"], {"blind": 0, "sampled": sample_rows, "full": 2000}[exposure])
+        presentation["preview_rows_omitted"] = want
+        remaining = min(DISCLOSURE_FILE_MAX_BYTES, max_bytes - footer_reserve - used - 1)
+        block = [f"- {rel} ({size} bytes)"]
+        if counts["kind"] == "opaque":
+            block += ["  a binary input: its rows cannot be counted, shown or held out.",
+                      "  Only structure is disclosed; object contents are not accessible in the coding view."]
+            for line in opaque_shape(path):
+                candidate = "  " + line
+                if (_disclosure_bytes(candidate) <= DISCLOSURE_RECORD_MAX_BYTES
+                        and _disclosure_bytes("\n".join(block + [candidate])) <= remaining):
+                    block.append(candidate)
+                else:
+                    presentation["metadata_omitted"] = True
+        else:
+            if counts["split"] == "too_small":
+                block.append(f"  {counts['total']} rows, too few to split (need {MIN_SPLIT_ROWS} each side); "
+                             "the whole file is visible and no held-out check is possible")
+            elif counts["split"] in ("ok", "content (no key column)"):
+                block.append(f"  {counts['total']} rows: {counts['visible']} visible, "
+                             f"{counts['holdout']} held out and never shown")
+            else:
+                block.append(f"  {counts['total']} rows, no holdout declared")
+            if remaining >= 512:
+                header = head_of(path, counts["kind"])
+                if header and _disclosure_bytes(header) > DISCLOSURE_RECORD_MAX_BYTES:
+                    presentation["header_omitted"] = True
+                    block.append("  Header and row previews omitted: header exceeds the 1024-byte presentation limit.")
+                elif header:
+                    # Preserve the schema as complete fields, including TSVs.
+                    columns = ", ".join(parse_table_record(header, path))
+                    if _disclosure_bytes(columns) <= DISCLOSURE_RECORD_MAX_BYTES:
+                        block.append("  columns: " + columns)
+                    else:
+                        presentation["header_omitted"] = True
+                        block.append("  Formatted column names omitted: use the coding view for the complete header.")
+                shown = []
+                record_prefix = ["```"] + ([header] if header else [])
+                base_bytes = _disclosure_bytes("\n".join(block))
+                # Leave room for fences and accurate row/omission counts.
+                records_left = remaining - base_bytes - _disclosure_bytes("\n".join(record_prefix)) - 256
+                if want and size <= 200_000_000 and not presentation["header_omitted"] and records_left > 0:
+                    examined = 0
+                    for body in iter_partition(path, rel, split, "visible",
+                                               counts["split"] in ("ok", "content (no key column)")):
+                        if examined >= want:
+                            break
+                        examined += 1
+                        length = _disclosure_bytes(body)
+                        if length > DISCLOSURE_RECORD_MAX_BYTES:
+                            presentation["oversize_rows_omitted"] += 1
+                            continue
+                        if length + 1 > records_left:
+                            break
+                        shown.append(body)
+                        records_left -= length + 1
+                if shown:
+                    block.extend(record_prefix + shown + ["```"])
+                fact["shown"] = len(shown)
+                presentation["preview_rows_omitted"] = want - len(shown)
+                if want:
+                    block.append(f"  {len(shown)} complete rows printed; "
+                                 f"{counts['visible'] - len(shown)} more visible rows not shown; "
+                                 f"{reachable} rows accessible in the coding view.")
+                    if presentation["oversize_rows_omitted"]:
+                        block.append(f"  {presentation['oversize_rows_omitted']} examined oversized records omitted intact.")
+        block_text = "\n".join(block)
+        if _disclosure_bytes(block_text) <= remaining and add_block(block):
+            presentation.update(rendered=True, bytes=_disclosure_bytes(block_text))
+        else:
+            # A record that was prepared but not emitted is not shown evidence.
+            fact["shown"] = 0
+            presentation["preview_rows_omitted"] = want
+            omitted_files += 1
+        omitted_previews += presentation["preview_rows_omitted"]
+    footer = (f"\nPresentation limit: {max_bytes} UTF-8 bytes. "
+              f"{omitted_files} file entries and {omitted_previews} eligible preview rows omitted. "
+              "Complete file facts remain in input_manifest.json. Accessible-data exposure and "
+              "the held-out partition are unchanged by these presentation limits.")
+    result = "\n".join(out) + footer
+    if _disclosure_bytes(result) > max_bytes:
+        die("internal disclosure byte-budget violation")
+    return result, facts
 
 
 def opaque_shape(path: Path) -> list:
@@ -1566,22 +1644,48 @@ def derivable_brief(preview: int = 8, claim_chars: int = 400) -> str:
 
 # ---------------------------------------------------------------- the prompt
 
+def support_excerpt(text: str, limit: int, reference: str = None) -> tuple:
+    """Bound supporting prose on complete UTF-8 lines, with explicit omissions."""
+    raw = text.encode("utf-8")
+    info = {"source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
+            "truncated": len(raw) > limit, "file": reference}
+    if len(raw) <= limit:
+        info.update({"rendered_bytes": len(raw), "excerpt_bytes": len(raw)})
+        return text, info
+    notice = (f"\n[Supporting context preview limited to {limit} bytes; source has {len(raw)} bytes. "
+              + (f"Read {reference} with tools in bounded ranges. " if reference else
+                 "No complete supporting file was supplied to this direct renderer. ")
+              + f"SHA256 {info['source_sha256']}. Omission is not evidence of absence.]\n")
+    room = max(0, limit - len(notice.encode("utf-8")))
+    head = raw[:room].decode("utf-8", errors="ignore")
+    # A clipped statement or quotation must not masquerade as a complete one.
+    head = head.rsplit("\n", 1)[0] + "\n" if "\n" in head else ""
+    rendered = head + notice
+    if len(rendered.encode("utf-8")) > limit:
+        raise PromptBudgetError("supporting-context budget is too small for its omission receipt")
+    info.update({"rendered_bytes": len(rendered.encode("utf-8")),
+                 "excerpt_bytes": len(head.encode("utf-8"))})
+    return rendered, info
+
+
 def build_prompt(problem: str, lock: dict, profile: dict, exposure: str,
                  sample_rows: int, disclosure: str, has_web, view: Path = None,
-                 table_rows: int = TABLE_SHOWN) -> str:
+                 table_rows: int = TABLE_SHOWN, context_dir: Path = None) -> str:
     view_description = {
         "blind": ("You are shown the shape of the input: names, headers, row and size counts. "
                   "No values and no readable copy. You cannot compute the answer by inspection, "
                   "so state the claim and let the verifier test it."),
-        "sampled": (f"You are shown {sample_rows} visible rows per file, the total count, and a "
-                    f"readable copy holding exactly those rows. The sample is for orientation: "
+        "sampled": (f"You receive a readable copy holding at most {sample_rows} visible rows per file "
+                    f"and a bounded preview of that copy in this prompt. The sample is for orientation: "
                     f"your code does not read it, it reads the complete visible side of the "
                     f"input, minus the held-out rows, so compute what you cannot see and let "
                     f"the verifier judge it. A claim that holds on the sample and fails on the "
                     f"rest is a rejection."),
-        "full": ("You are shown the whole visible side, up to a cap, and a readable copy of it. "
-                 "Treat any claim you can answer from that view as sighted: the harness files it "
-                 "as such, and it counts only if it survives the held-out rows."),
+        "full": ("Your readable tabular/text view contains the whole permitted visible side. "
+                 "Only bounded previews are pasted into this prompt; use tools to inspect relevant "
+                 "files as needed. Opaque whole objects are listed by structure, not copied into "
+                 "that view. Full accessible rows count as sighted even when omitted from the prompt. "
+                 "The presentation budget does not create an unseen confirmation set."),
     }[exposure]
     boundary = ("The prompt and the folder named under Input are the whole of what you have "
                 "been given. Do not go looking for the project directory, the original input "
@@ -1650,7 +1754,22 @@ is a reading of whatever you are shown, and the harness records it as such."""
     runtime_rule = ("Use Python standard library and these preinstalled distributions: "
                     + ", ".join(packages) + ". Do not install packages or use the network."
                     if packages else "Python standard library only. No third-party packages or network.")
-    return f"""You are the experiment proposer for a research harness. A machine consumes your
+    sections = {"input": disclosure, "corpus": corpus_brief(profile, lock),
+                "known_claims": known_brief(limit=table_rows, query=problem),
+                "prior_attempts": prior_brief(blind=(exposure == "blind")),
+                "refusals": refused_brief(), "derivable": derivable_brief(),
+                "own_results": own_results_brief(), "agenda": agenda_brief()}
+    context_access = (
+        f"Complete supporting sections are in {Path(context_dir).name}/ and the complete input "
+        "inventory/disclosure facts are in input_manifest.json. Inspect these with tools in "
+        "bounded ranges; do not paste entire datasets back into model context. These files do "
+        "not grant access to a held-out partition. Short previews do not reduce recorded data exposure."
+        if context_dir is not None else
+        "Supporting sections below may have explicit presentation omissions; these are not "
+        "evidence that the source material is empty.")
+
+    def assemble(rendered):
+        return f"""You are the experiment proposer for a research harness. A machine consumes your
 output, not a person, so follow the contract exactly.
 
 # Problem
@@ -1671,21 +1790,23 @@ policy. A verifier you write yourself cannot establish independent confirmation.
 
 # Input
 
-{disclosure}
+{context_access}
+
+{rendered['input']}
 
 # Prior art
 
-{corpus_brief(profile, lock)}
+{rendered['corpus']}
 
-{known_brief(limit=table_rows, query=problem)}
+{rendered['known_claims']}
 
 # Already tried
 
-{prior_brief(blind=(exposure == 'blind'))}
+{rendered['prior_attempts']}
 
 # Refused before you
 
-{refused_brief()}
+{rendered['refusals']}
 
 Those were refused, not run: nothing is known about whether they are true. A
 refusal of `trivial` means a reader would have written the claim down before
@@ -1694,7 +1815,7 @@ propose a sibling of a refused claim with new cutoffs.
 
 # Results you may build on
 
-{derivable_brief()}
+{rendered['derivable']}
 
 An honest stop is part of the contract. If every claim you can think of is already
 on that list, or is already prior art, do not write a near-repeat with new wording:
@@ -1727,11 +1848,11 @@ source is a url and a sentence, never a title alone.
 
 # What this record already shows
 
-{own_results_brief()}
+{rendered['own_results']}
 
 # The agenda
 
-{agenda_brief()}
+{rendered['agenda']}
 
 # Mechanisms and useful experiments
 
@@ -1864,6 +1985,40 @@ what the result can count as.
 
 Reply with one sentence naming the claim you chose.
 """
+    # Never truncate the frozen task or the mandatory implementation contract.
+    # The data preview has already counted exactly which rows it renders, so it
+    # is also kept intact here; shrinking it would falsify those disclosure facts.
+    mandatory = assemble({name: (disclosure if name == "input" else "") for name in sections})
+    require_prompt_budget(mandatory, "frozen problem, instructions and data preview")
+    caps = {"corpus": 4096, "known_claims": 16384, "prior_attempts": 4096,
+            "refusals": 4096, "derivable": 8192, "own_results": 4096, "agenda": 4096}
+    available = PROMPT_MAX_BYTES - len(mandatory.encode("utf-8"))
+    minimum = 512
+    if available < minimum * len(caps):
+        raise PromptBudgetError("frozen problem and mandatory instructions leave insufficient "
+                                "room for context references within the 96 KiB prompt budget; "
+                                "reduce the explicit task, not its frozen decision criteria")
+    extra = available - minimum * len(caps)
+    rendered, receipts = {"input": disclosure}, {}
+    if context_dir is not None:
+        context_dir = Path(context_dir)
+        context_dir.mkdir(parents=True, exist_ok=True)
+    for name, cap in caps.items():
+        allocation = min(cap, minimum + extra * cap // sum(caps.values()))
+        reference = f"{context_dir.name}/{name}.md" if context_dir is not None else None
+        if context_dir is not None:
+            (context_dir / f"{name}.md").write_text(sections[name], encoding="utf-8")
+        rendered[name], receipts[name] = support_excerpt(sections[name], allocation, reference)
+    prompt = assemble(rendered)
+    receipt = require_prompt_budget(prompt)
+    receipt.update({"mandatory_bytes": len(mandatory.encode("utf-8")),
+                    "input_preview_bytes": len(disclosure.encode("utf-8")),
+                    "exposure": exposure, "sections": receipts,
+                    "scope": "presentation budget; accessible data exposure remains unchanged"})
+    if context_dir is not None:
+        (context_dir.parent / "prompt_budget.json").write_text(json.dumps(receipt, indent=2) + "\n",
+                                                              encoding="utf-8")
+    return prompt
 
 
 # ---------------------------------------------------------------- the gates
@@ -2274,6 +2429,128 @@ def validate_proposal(prop_dir: Path, facts: dict, profile: dict, known: list,
 PROPOSAL_FILES = ("experiment.toml", "derive.py", "verify.py")
 DSH_BIN = os.environ.get("DSH_BIN") or "dsh"
 
+# Presentation budget, independent of epistemic exposure and model completion
+# tokens. A pipe avoids execve's argument limit; it does not enlarge context.
+PROMPT_MAX_BYTES = 96 * 1024
+
+
+class PromptBudgetError(ValueError):
+    pass
+
+
+class AgentLaunchError(OSError):
+    """A process could not start; this is not a scientific or permission verdict."""
+
+
+def prompt_receipt(prompt: str) -> dict:
+    if not isinstance(prompt, str):
+        raise PromptBudgetError("agent prompt must be text")
+    mode = os.environ.get("DSH_PROMPT_TRANSPORT", "stdin")
+    if mode not in ("stdin", "argv"):
+        raise PromptBudgetError("DSH_PROMPT_TRANSPORT must be stdin or argv")
+    encoded = prompt.encode("utf-8")
+    return {"utf8_bytes": len(encoded), "max_bytes": PROMPT_MAX_BYTES,
+            "sha256": hashlib.sha256(encoded).hexdigest(), "transport": mode}
+
+
+def require_prompt_budget(prompt: str, label: str = "agent prompt") -> dict:
+    receipt = prompt_receipt(prompt)
+    if receipt["utf8_bytes"] > PROMPT_MAX_BYTES:
+        raise PromptBudgetError(
+            f"{label} is {receipt['utf8_bytes']:,} UTF-8 bytes, exceeding the "
+            f"{PROMPT_MAX_BYTES:,}-byte presentation budget. The frozen problem and "
+            "mandatory instructions are never truncated. Move supporting material to "
+            "the provided context files or reduce the explicit task; no agent was started.")
+    return receipt
+
+
+def invoke_agent(profile_name: str, prompt: str, cwd: Path, timeout: int):
+    """Submit one bounded task without placing its text in argv by default.
+
+    Official DSH headless accepts a lone '-' and reads stdin verbatim. The argv
+    mode is an explicit compatibility option for old custom wrappers, subject
+    to the same byte budget. Never retry using another transport automatically:
+    the first agent might already have produced files or other side effects.
+    """
+    receipt = require_prompt_budget(prompt)
+    command = [DSH_BIN, "--profile", profile_name,
+               "-" if receipt["transport"] == "stdin" else prompt]
+    options = {"cwd": cwd, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+               "text": True, "encoding": "utf-8", "errors": "replace",
+               "start_new_session": True,
+               "stdin": subprocess.PIPE if receipt["transport"] == "stdin" else subprocess.DEVNULL}
+    process = None
+    handle_sigterm = threading.current_thread() is threading.main_thread()
+    previous_sigterm = signal.getsignal(signal.SIGTERM) if handle_sigterm else None
+
+    def interrupted(signum, _frame):
+        # discovery may terminate lab's group before this call's own timeout.
+        # DSH owns another session, so lab must unwind and stop that group too.
+        raise SystemExit(128 + signum)
+
+    try:
+        if handle_sigterm:
+            signal.signal(signal.SIGTERM, interrupted)
+        try:
+            process = subprocess.Popen(command, **options)
+        except OSError as exc:
+            if exc.errno == errno.E2BIG:
+                detail = ("E2BIG: the operating system refused the argument/environment size "
+                          f"before DSH started ({receipt['utf8_bytes']} prompt bytes via "
+                          f"{receipt['transport']}). Check wrapper arguments and environment size; "
+                          "use the supported stdin transport. This is not a filesystem permission error.")
+            elif exc.errno == errno.ENOENT:
+                detail = f"agent executable or its interpreter is missing: {DSH_BIN}"
+            elif exc.errno == errno.EACCES:
+                detail = f"agent executable is not executable or its directory is inaccessible: {DSH_BIN}"
+            else:
+                detail = f"agent launch failed before a response: {exc.strerror or exc}"
+            raise AgentLaunchError(exc.errno, detail) from exc
+        try:
+            stdout, stderr = process.communicate(
+                input=prompt if receipt["transport"] == "stdin" else None, timeout=timeout)
+        except subprocess.TimeoutExpired as original:
+            # DSH tools may spawn children. Killing only the direct process leaves
+            # them able to write after the proposal has been recorded or cleaned up.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = process.communicate()
+            else:
+                # A reaped parent does not prove that children which closed their
+                # inherited pipes have stopped. Terminate any remaining group too.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from original
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    except BaseException:
+        # SystemExit/KeyboardInterrupt must not orphan the separate DSH session.
+        # Reap the leader even if cancellation interrupted communicate's cleanup.
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+        raise
+    finally:
+        if handle_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
 
 def proposals() -> dict:
     out = {}
@@ -2319,7 +2596,11 @@ def close_orphans(max_age_s: int = 600) -> list:
 
 
 def next_proposal_id() -> str:
-    return f"p{len(proposals()) + 1:04d}"
+    # Failed preparation can leave useful evidence without a started proposal.
+    # Never overwrite that directory when the next attempt is prepared.
+    ids = set(proposals()) | {path.name for path in (LAB / "proposals").glob("p[0-9]*")}
+    highest = max((int(name[1:]) for name in ids if re.fullmatch(r"p[0-9]+", name)), default=0)
+    return f"p{highest + 1:04d}"
 
 
 def profile_has_web(profile: str):
@@ -2430,18 +2711,28 @@ def review_claim(statement: str, falsifier: str, known: list, profile_name: str,
                                   known=known_text)
     scratch = Path(tempfile.mkdtemp(prefix="dshrh-review-"))
     t0 = time.time()
+    failure = None
+    err = ""
     try:
-        proc = subprocess.run([DSH_BIN, "--profile", profile_name, prompt],
-                              cwd=scratch, timeout=timeout, capture_output=True, text=True)
-        out, rc = proc.stdout, proc.returncode
-    except subprocess.TimeoutExpired:
+        proc = invoke_agent(profile_name, prompt, scratch, timeout)
+        out, err, rc = proc.stdout, proc.stderr, proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        out, err, rc = exc.stdout or "", exc.stderr or "", -1
+        failure = f"agent timed out after {timeout}s"
+    except (OSError, PromptBudgetError) as exc:
         out, rc = "", -1
-        (scratch / "timeout").write_text("1")
+        failure = str(exc)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     review = parse_review(out)
     review.update({"exit": rc, "duration_s": round(time.time() - t0, 1),
-                   "profile": profile_name})
+                   "profile": profile_name, "input": prompt_receipt(prompt)})
+    if failure:
+        review.update({"verdict": "unclear", "parsed": False})
+        review["reason"] = "contribution review could not run: " + failure
+        review["infrastructure_error"] = failure
+        review["stdout"] = out
+        review["stderr"] = err
     return review
 
 
@@ -2662,6 +2953,10 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
     profile = problem_profile()
     if exposure not in EXPOSURES:
         die(f"--exposure must be one of {', '.join(EXPOSURES)}")
+    try:
+        require_prompt_budget(problem, "frozen problem prompt")
+    except PromptBudgetError as exc:
+        die(str(exc))
     # Refuse before anything is recorded: an orphan proposal in the ledger is a
     # mystery for the next reader, and `lab repair` should not be the first thing a
     # user learns.
@@ -2693,11 +2988,31 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
     # row outside the slice is a claim about prior art the proposer had to work for,
     # not an unknown id: refusing it would make citability a function of display.
     known = known_claims()
+    try:
+        # Check the complete prompt before even querying the DSH profile. The
+        # no-web wording is the longer branch and is the conservative default.
+        prompt = build_prompt(problem, lock, profile, exposure, sample_rows,
+                              disclosure, False, view, table_rows, scratch / "context")
+    except PromptBudgetError as exc:
+        shutil.rmtree(scratch, ignore_errors=True)
+        (prop_dir / "preparation_error.json").write_text(json.dumps({
+            "type": type(exc).__name__, "message": str(exc), "agent_started": False}) + "\n")
+        die(str(exc))
     has_web = profile_has_web(profile_name)
     gate_claim.has_web = has_web
-    prompt = build_prompt(problem, lock, profile, exposure, sample_rows,
-                          disclosure, has_web, view, table_rows)
-    (prop_dir / "prompt.md").write_text(prompt)
+    if has_web:
+        prompt = build_prompt(problem, lock, profile, exposure, sample_rows,
+                              disclosure, True, view, table_rows, scratch / "context")
+    (prop_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+    (scratch / "task.md").write_text(prompt, encoding="utf-8")
+    receipt = prompt_receipt(prompt)
+    input_manifest = {"exposure": exposure, "files": {
+        rel: {"sha256": lock["files"][rel], **fact} for rel, fact in facts.items()},
+        "view": view_manifest, "scope": "complete inventory; only permitted visible data are readable"}
+    for directory in (scratch, prop_dir):
+        (directory / "input_manifest.json").write_text(json.dumps(input_manifest, indent=2) + "\n", encoding="utf-8")
+    shutil.copy2(scratch / "prompt_budget.json", prop_dir / "prompt_budget.json")
+    shutil.copytree(scratch / "context", prop_dir / "context", dirs_exist_ok=True)
 
     append({
         "event": "proposal_started",
@@ -2705,6 +3020,9 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         "problem": problem,
         "started_at": now(),
         "prompt_sha256": sha256_file(prop_dir / "prompt.md"),
+        "prompt_bytes": receipt["utf8_bytes"],
+        "prompt_transport": receipt["transport"],
+        "prompt_budget_file": "prompt_budget.json",
         "l0": lock["l0"],
         "exposure": exposure,
         "disclosure": facts,
@@ -2721,22 +3039,22 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         print(f"{pid}  asking {profile_name} for one experiment "
               f"(exposure {exposure}, cwd outside the project)")
     t0 = time.time()
+    launch_error = None
     try:
-        proc = subprocess.run(
-            [DSH_BIN, "--profile", profile_name, prompt],
-            cwd=scratch, timeout=timeout, capture_output=True, text=True,
-        )
+        proc = invoke_agent(profile_name, prompt, scratch, timeout)
         duration = time.time() - t0
         rc, out, err = proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         duration = time.time() - t0
-        rc, out, err = -1, "", f"agent timed out after {timeout}s"
+        rc, out, err = -1, exc.stdout or "", (exc.stderr or "") + f"\nagent timed out after {timeout}s"
     except OSError as exc:
-        # A wrong DSH_BIN is a setup mistake, and a traceback is not an error
-        # message: name the binary and the reason, and leave nothing recorded.
-        shutil.rmtree(scratch, ignore_errors=True)
-        die(f"could not run the agent ({DSH_BIN}): {exc.strerror or exc}. "
-            f"Set DSH_BIN to the dsh executable, or put dsh on PATH")
+        # proposal_started is already durable. Close it normally below, retaining
+        # the prompt, view manifest and the real infrastructure failure.
+        duration = time.time() - t0
+        rc, out, err = -1, "", str(exc)
+        launch_error = {"type": type(exc).__name__, "errno": exc.errno,
+                        "message": str(exc), "agent_started": False}
+        (prop_dir / "launch_error.json").write_text(json.dumps(launch_error, indent=2) + "\n")
 
     # A long-thinking agent sometimes ends its turn still planning and writes
     # nothing. The directory is the deliverable, so an empty one is worth one
@@ -2747,7 +3065,9 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         nudge = (
             "Your previous turn ended without writing experiment.toml, derive.py or "
             "verify.py, so this proposal has no deliverable. The working directory is "
-            + str(scratch) + " and it is empty. Write the three files now, in this "
+            + str(scratch) + ". Read task.md for the original frozen problem, protocol, "
+            "data-view and verification instructions; preserve them exactly. The required "
+            "output files are missing. Write the three files now, in this "
             "directory, with the tools: a complete experiment.toml (claim, falsifier, "
             "check, comparison, evidence, scope, p_confirm, plan), a derive.py that "
             "reads L0 from the environment and writes results.csv, and a verify.py "
@@ -2755,20 +3075,25 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
             "harness expects. Do not explain the plan in prose; write the files, then "
             "stop."
         )
+        (prop_dir / "nudge.md").write_text(nudge, encoding="utf-8")
+        (prop_dir / "nudge_input.json").write_text(json.dumps(prompt_receipt(nudge), indent=2) + "\n")
         try:
-            proc = subprocess.run(
-                [DSH_BIN, "--profile", profile_name, nudge],
-                cwd=scratch, timeout=timeout, capture_output=True, text=True,
-            )
+            proc = invoke_agent(profile_name, nudge, scratch, timeout)
             duration = time.time() - t0
             rc, out2, err2 = proc.returncode, proc.stdout, proc.stderr
             out = (out or "") + "\n--- second turn ---\n" + (out2 or "")
             err = (err or "") + "\n--- second turn ---\n" + (err2 or "")
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        except (subprocess.TimeoutExpired, OSError, PromptBudgetError) as exc:
+            rc = -1
+            duration = time.time() - t0
+            if isinstance(exc, subprocess.TimeoutExpired):
+                out = (out or "") + "\n--- second turn ---\n" + (exc.stdout or "")
+                err = (err or "") + "\n--- second turn ---\n" + (exc.stderr or "")
+            err = (err or "") + "\n--- second turn failed ---\n" + str(exc)
 
     (prop_dir / "agent.log").write_text(
-        f"cmd: {DSH_BIN} --profile {profile_name} <prompt>\nexit={rc}\n"
+        f"cmd: {DSH_BIN} --profile {profile_name} <{receipt['transport']} prompt>\nexit={rc}\n"
+        f"prompt_bytes={receipt['utf8_bytes']}\nprompt_sha256={receipt['sha256']}\n"
         f"duration_s={duration:.1f}\ncwd={scratch}\nview={view}\n"
         f"\n--- stdout ---\n{out}\n--- stderr ---\n{err}"
     )
@@ -2795,6 +3120,9 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
     # a claim a reader can actually judge.
     if rc != 0 and status != "valid":
         problems.append(f"agent exited {rc}")
+    if launch_error:
+        status = "invalid"
+        problems.append("agent launch failed before execution: " + launch_error["message"])
 
     # The gate can check form; it cannot check whether anyone would learn
     # anything. When the profile asks for a review, a separate agent answers that
@@ -2830,6 +3158,7 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         "finished_at": now(),
         "status": status,
         "agent_exit": rc,
+        "launch_error": launch_error,
         "duration_s": round(duration, 1),
         "files": hashes,
         "problems": problems,
@@ -2874,7 +3203,19 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
 
 def cmd_propose(args) -> None:
     profile = problem_profile()
-    run_proposal(args.problem, args.exposure or profile["exposure"], args.sample_rows,
+    problem = args.problem
+    if args.problem_file is not None:
+        try:
+            with Path(args.problem_file).open("rb") as source:
+                raw = source.read(PROMPT_MAX_BYTES + 1)
+            if len(raw) > PROMPT_MAX_BYTES:
+                die(f"problem file exceeds the {PROMPT_MAX_BYTES:,}-byte prompt budget; "
+                    "reduce the explicit frozen task or move supporting material to context files. "
+                    "No agent was started.")
+            problem = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            die(f"cannot read UTF-8 problem file {args.problem_file}: {exc}")
+    run_proposal(problem, args.exposure or profile["exposure"], args.sample_rows,
                  args.profile, args.timeout, table_rows=args.table_rows)
 
 
@@ -5378,15 +5719,18 @@ def cmd_claims_extract(args, profile: dict) -> None:
             (work / "claims.json").unlink(missing_ok=True)
             t0 = time.time()
             try:
-                proc = subprocess.run([DSH_BIN, "--profile", args.profile, ask],
-                                      cwd=work, timeout=args.timeout,
-                                      capture_output=True, text=True)
+                proc = invoke_agent(args.profile, ask, work, args.timeout)
                 rc, out, err = proc.returncode, proc.stdout, proc.stderr
-            except subprocess.TimeoutExpired:
-                rc, out, err = -1, "", f"timed out after {args.timeout}s"
+            except subprocess.TimeoutExpired as exc:
+                rc, out, err = -1, exc.stdout or "", (exc.stderr or "") + f"\ntimed out after {args.timeout}s"
+            except (OSError, PromptBudgetError) as exc:
+                rc, out, err = -1, "", str(exc)
             duration = time.time() - t0
+            receipt = prompt_receipt(ask)
+            (work / f"input-{attempt}.json").write_text(json.dumps(receipt, indent=2) + "\n")
             (work / "agent.log").write_text(
-                f"cmd: {DSH_BIN} --profile {args.profile} <prompt>\nattempt={attempt}\n"
+                f"cmd: {DSH_BIN} --profile {args.profile} <{receipt['transport']} prompt>\nattempt={attempt}\n"
+                f"prompt_bytes={receipt['utf8_bytes']}\nprompt_sha256={receipt['sha256']}\n"
                 f"exit={rc}\nduration_s={duration:.1f}\n\n--- stdout ---\n{out}\n"
                 f"--- stderr ---\n{err}")
             payload = read_json_object(work / "claims.json")
@@ -5632,7 +5976,9 @@ def main() -> None:
     p.set_defaults(func=cmd_ls)
 
     p = sub.add_parser("propose", help="ask a headless dsh agent for one experiment")
-    p.add_argument("--problem", required=True, help="the research question to attack")
+    task = p.add_mutually_exclusive_group(required=True)
+    task.add_argument("--problem", help="the research question to attack")
+    task.add_argument("--problem-file", type=Path, help="read the exact UTF-8 task from a bounded file")
     p.add_argument("--exposure", choices=EXPOSURES, default=None,
                    help="what to show the agent (default: the profile's exposure)")
     p.add_argument("--sample-rows", type=int, default=5,
