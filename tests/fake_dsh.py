@@ -5,7 +5,7 @@ The suite needs an agent that is exactly as fast, as deterministic and as wrong 
 a test requires, so this script is one switch per behaviour rather than one script
 per test:
 
-  FAKE_MODE      valid | unknown | abstain | derive | derive_bad | derive_self
+  FAKE_MODE      valid | unknown | abstain | derive | derive_bad | derive_self | review | extract
   FAKE_NEAREST   cite this prior-art id instead of the first one in the prompt
   FAKE_EVIDENCE  name this file as the claim's evidence (default t.csv)
   FAKE_SCOPE     rows | whole, the claim's scope (default rows)
@@ -16,12 +16,18 @@ per test:
   FAKE_BROKEN    derive (crash the code), verify_exit, verify_json
   FAKE_SLEEP     seconds to sleep before writing, for the lock test
   FAKE_CWD_LOG   write the cwd and whether a view folder was visible
+  FAKE_PROMPT_LOG append a JSON receipt of prompt transport (never prompt content)
+  FAKE_DUMP_LOG  append a line when the profile is queried
+  FAKE_EMPTY_ONCE marker path: the first call writes no proposal files
+  FAKE_EXTRACT_PAYLOAD JSON file copied to claims.json in extract mode
+  FAKE_VIEW_PROBE relative file to hash in the prompt-transport receipt
 
 The verifier counts the held-out rows it is actually given instead of inventing a
 number: the harness checks that count against the split, so a fake that guessed
 would be testing the fake.
 """
 import json
+import hashlib
 import os
 import re
 import sys
@@ -29,10 +35,46 @@ import time
 
 args = sys.argv[1:]
 if "--dump-config" in args:
+    if os.environ.get("FAKE_DUMP_LOG"):
+        with open(os.environ["FAKE_DUMP_LOG"], "a") as handle:
+            handle.write("profile queried\n")
     print("tools: []")          # no web search, so novelty stays unsupported
     sys.exit(0)
-prompt = args[-1]
+stdin = sys.stdin.buffer.read() if args and args[-1] == "-" else b""
+prompt = stdin.decode("utf-8") if args and args[-1] == "-" else args[-1]
+if os.environ.get("FAKE_PROMPT_LOG"):
+    encoded = prompt.encode("utf-8")
+    record = {"argv_bytes": [len(value.encode("utf-8")) for value in args],
+              "stdin_bytes": len(stdin), "prompt_bytes": len(encoded),
+              "prompt_sha256": hashlib.sha256(encoded).hexdigest(),
+              "stdin_marker": bool(args and args[-1] == "-")}
+    probe = os.environ.get("FAKE_VIEW_PROBE")
+    if probe:
+        with open(probe, "rb") as source:
+            content = source.read()
+        record["view_probe"] = {"path": probe, "bytes": len(content),
+                                "sha256": hashlib.sha256(content).hexdigest()}
+    with open(os.environ["FAKE_PROMPT_LOG"], "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+if os.environ.get("FAKE_EMPTY_ONCE"):
+    marker = os.environ["FAKE_EMPTY_ONCE"]
+    if not os.path.exists(marker):
+        with open(marker, "w") as handle:
+            handle.write("first call completed without files\n")
+        print("The fixture returned only a plan.")
+        sys.exit(0)
 mode = os.environ.get("FAKE_MODE", "valid")
+
+if mode == "review":
+    print(json.dumps({"verdict": "contribution", "reason": "The controlled fixture identifies a discriminating test."}))
+    sys.exit(0)
+if mode == "extract":
+    with open(os.environ["FAKE_EXTRACT_PAYLOAD"], encoding="utf-8") as source:
+        payload = json.load(source)
+    with open("claims.json", "w", encoding="utf-8") as target:
+        json.dump(payload, target)
+    print("Wrote the supplied extraction fixture.")
+    sys.exit(0)
 
 if os.environ.get("FAKE_SLEEP"):
     time.sleep(float(os.environ["FAKE_SLEEP"]))

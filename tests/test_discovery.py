@@ -298,7 +298,7 @@ from pathlib import Path
 if "--dump-config" in sys.argv:
     print("tools: []")
     raise SystemExit(0)
-prompt = sys.argv[-1]
+prompt = sys.stdin.read() if sys.argv[-1] == "-" else sys.argv[-1]
 if prompt.startswith("You are the reader who decides"):
     print(json.dumps({"verdict": "contribution", "reason": "An independent numeric fixture checks the scientific handoff."}))
     raise SystemExit(0)

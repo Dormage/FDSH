@@ -18,7 +18,11 @@ error message to 86,400 seconds while leaving its condition at 7,200. Keep a
 record of that patch before taking the updated branch. The runtime condition and
 message must agree; increasing a message alone cannot change a budget.
 
-For the paths in the handoff:
+The original discovery PR has been merged. The prompt-size and stdin fixes are
+on the follow-up branch `fix/bounded-discovery-prompts`, based on current `main`.
+Fetching the old `research/fungal-discovery-evidence` branch is insufficient for
+this follow-up. For the paths in the handoff, when creating the new local branch
+for the first time:
 
 ```bash
 harness_dir=/home/dormage/Documents/Research/FDSH-work
@@ -26,15 +30,18 @@ study_dir=/home/dormage/Documents/Research/FungiDSH/study
 git -C "$harness_dir" status --short
 git -C "$harness_dir" diff -- discovery.py
 git -C "$harness_dir" stash push -m "Preserve local discovery budget patch before recovery update" -- discovery.py
-git -C "$harness_dir" fetch origin research/fungal-discovery-evidence
-git -C "$harness_dir" merge --ff-only origin/research/fungal-discovery-evidence
+git -C "$harness_dir" fetch origin main fix/bounded-discovery-prompts
+git -C "$harness_dir" switch --create fix/bounded-discovery-prompts \
+  --track origin/fix/bounded-discovery-prompts
 ```
 
-This preserves the edit in Git's stash and updates only the existing worktree
-branch. Do not reapply the old bounds patch. If the fast-forward is refused,
-inspect the local divergence; do not reset or discard other work. No bootstrap,
-unzip or replacement of the study is needed, and existing round directories
-should remain intact.
+This preserves the reported edit in Git's stash and switches the existing
+worktree to the follow-up branch; the prior branch remains available. Do not
+reapply the old bounds patch. If the new branch already exists, use its worktree
+and update it with a normal fast-forward. If Git refuses a switch or update,
+inspect the local changes or divergence; do not force it or discard other work.
+No bootstrap, unzip or replacement of the study is needed, and existing round
+directories should remain intact.
 
 ## Set budgets in the study configuration
 
@@ -73,6 +80,142 @@ The per-experiment `execution_parameters.runtime_seconds` remains an integer in
 request a different study design. The harness must not silently shorten a
 registered simulation or accept a budget that it cannot enforce. `--timeout`
 controls DSH authoring work; `model.timeout_s` controls endpoint reads.
+
+## Recover from an oversized DSH prompt (`E2BIG`)
+
+The later handoff reported a `prompt.md` of **30,903,187 bytes** and a failed
+`subprocess.run([DSH_BIN, "--profile", profile, prompt])`. On that Linux system,
+the per-argument limit was 131,072 bytes. The larger aggregate `ARG_MAX` does not
+permit one argument to exceed its own limit. The kernel rejects this launch
+before DSH starts; changing API token budgets, waiting longer or adjusting
+filesystem permissions cannot repair that invocation.
+
+There are two separate corrections: bounded prompt construction and a supported
+transport that does not place the prompt in an argument. Both are implemented.
+
+### What was filling the prompt
+
+The old full-disclosure renderer could paste up to 2,000 rows **from each text
+file**, with no aggregate byte budget. It also placed no bound on an individual
+CSV field, header or physical text line. Hundreds of tables, wide coordinate
+columns, or large `.txt`/`.jsonl` records could therefore produce a large prompt
+even when the nominal row count looked modest. Ordinary `.json` graphs are
+classified as opaque whole objects, and were not pasted as text rows. TIFF and
+other opaque files were also described by metadata; their image pixels were not
+the text payload responsible for this failure.
+
+Changing only `problem.toml` to `exposure = "sampled"` does not fix discovery's
+handoff: `discovery.py` deliberately invokes `lab propose --exposure full` because
+its hypotheses already used development evidence. A smaller presentation must
+not make that exposure appear blind or restore an independent confirmation claim.
+
+The corrected renderer has a **24 KiB aggregate disclosure budget** and bounds
+individual excerpts. The complete initial DSH prompt is limited to **96 KiB of
+UTF-8 bytes**, including instructions and the selected protocol. The permitted
+input view remains available to the coding agent's tools. `input_manifest.json`
+provides the complete permitted file inventory, and supporting material that
+does not fit inline is available under `context/*.md`. The prompt identifies
+these files and marks omitted excerpts. This changes presentation, while
+retaining the recorded exposure, split and reachable-data facts.
+
+Each new proposal retains a `prompt_budget.json` receipt beside `prompt.md`.
+It records the exact UTF-8 byte count, budget, prompt SHA-256, selected transport,
+mandatory-text and input-preview sizes, and each supporting section's original
+size, rendered size, source hash and omission status. The complete supporting
+files and `input_manifest.json` are also retained with the proposal. Inspect
+these records to distinguish inline excerpts from data the agent could reach
+with its tools.
+
+The exact selected hypothesis, falsifier, executable parameters and decision
+rule are not silently shortened to fit. If the mandatory task and protocol alone
+exceed the prompt budget, the handoff fails explicitly before an agent call.
+Review that unusually large task and prepare a deliberately scoped protocol.
+Moving the same unbounded data dump to stdin would only move the failure from
+process launch to the model's input context.
+
+### DSH already supports stdin
+
+The official headless interface accepts the complete task on stdin when the
+positional task is omitted or is a lone `-`. A supplied positional task takes
+precedence and prevents stdin from supplying the task. This behavior was checked
+against the official [headless documentation](https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/bundle/headless/README.md)
+and [runner source](https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/bundle/headless/src/index.ts)
+at commit `4b399c39a6d1479cd84ca591b4d7c88e24d38a96` (package
+`0.2.3-alpha.2`). It does not require an invented `--prompt-file` option or a
+separate stdin wrapper.
+
+The updated `lab` uses the equivalent of:
+
+```python
+subprocess.run(
+    [DSH_BIN, "--profile", profile, "-"],
+    input=prompt,
+    text=True,
+    encoding="utf-8",
+    # The existing working directory, timeout and output capture also apply.
+)
+```
+
+The same transport is used for proposal creation, missing-file nudges, claim
+review and literature claim extraction. Prompt bytes are sent as data, without
+shell expansion, and the saved prompt remains available for inspection.
+
+The outer handoff is protected too: `discovery.py` now calls
+`lab propose --problem-file <round>/lab_question.txt`. That **lab** option reads
+the exact frozen UTF-8 task from a bounded file, so the discovery-to-lab subprocess
+does not put it in one large argument either. It is separate from the DSH stdin
+interface; `--problem-file` is not passed to DSH.
+
+The installed DSH version on the study machine has not been inspected here.
+Check its interface without requesting an inference:
+
+```bash
+dsh --profile headless --help
+```
+
+For a custom `DSH_BIN` wrapper, ensure it forwards `-` and stdin correctly. An
+explicit compatibility setting, `DSH_PROMPT_TRANSPORT=argv`, retains positional
+transport for wrappers that require it, subject to the same 96 KiB prompt limit.
+It is not a way to send the old 30 MB payload. The harness does not automatically
+retry through another transport after a failed invocation: a process may have
+already acted, and an automatic fallback could duplicate its work.
+
+Launch failures after a recorded proposal starts now produce a terminal
+`proposal_finished` event and retain `agent.log` and `launch_error.json`.
+The error identifies argument/environment size, missing executable/interpreter,
+or access failure as appropriate. It no longer presents every launch failure as
+an instruction to fix `PATH`. A timed-out DSH invocation is terminated as a
+process group, and captured output is retained, so ordinary child processes
+cannot continue writing after the proposal's scratch workspace is cleaned up.
+
+### Continue the local study
+
+Update the existing worktree and preserve the failed proposal and round records.
+Keep the study's exposure and holdout settings truthful; no data re-extraction,
+unzip, or L0 reset is required for this transport fix. Inspect the relevant
+`lab-propose.json`, `.lab/proposals/<id>/prompt.md`, `prompt_budget.json`,
+`agent.log`, any `launch_error.json`, and the ledger before deciding which
+operation to repeat. An `E2BIG` launch failure is not a numerical test or evidence
+against a hypothesis.
+
+Planning-only `discovery.py resume` still does not replay a round that reached
+the execution handoff. Start a new recorded cycle after the setup check below.
+The duplicate-protocol gate now recognizes a narrow exception for a proven
+agent launch failure. It checks the current lab ledger, the exact frozen task,
+the proposal's identity and the failure evidence. For the older code, that
+evidence must include the harness's own `E2BIG` launch error in
+`lab-propose.json`; new failures carry an explicit `agent_started: false`
+receipt. A missing numerical result alone is insufficient.
+
+Any related adoption, generated experiment files, numerical attempt, downstream
+run record or ambiguous execution state blocks this exception. A timeout or a
+failed scientific test cannot be relabelled as a launch failure. The current
+ledger is checked again when selecting the new cycle, so a saved historical
+retry flag cannot override a later execution. The new round records
+`retry_of_launch_failures`, and the original round and proposal remain intact.
+The new cycle must still pass the normal scientific and implementation reviews.
+Do not delete old attempts or change the scientific decision rule merely to
+make a repeated run advance.
 
 ## How the three inference slots are used
 
@@ -257,10 +400,12 @@ second numerical test while the first one's status is ambiguous. Inspect
 any failure after execution started. A completed planning-only round is also
 complete; `resume --execute` does not convert it into a new execution.
 
-## Run a fresh cycle when the evidence changed
+## Run a fresh cycle
 
-If the manifest or packet needed correction, use the corrected packet and a new
-round. For example:
+After fixing a launch failure, start a new round using the existing validated
+packet. If the manifest or packet also needed correction, use the corrected
+packet instead. The example below uses the `packet_qc_v2` built earlier in this
+guide; substitute the actual validated packet path for your study:
 
 ```bash
 python3 "$harness_dir/discovery.py" round --project "$study_dir" \
@@ -296,6 +441,7 @@ completed protocol until it gives a desirable answer.
 | `runtime_seconds` exceeds 7,200 | The proposed computation exceeds the execution contract. | Ask the model to produce a feasible plan; do not silently clamp the time or relax the validator. |
 | HTTP read timeout | No complete response was received before the configured wait expired. | Retain the failed call, check the endpoint and timeout, and explicitly retry that stage. It is not evidence against the hypothesis. |
 | Missing lock, claims or dependency | The study cannot run the proposed experiment yet. | Finish local setup before making expensive planning calls with `--execute`. |
+| `Argument list too long` / `E2BIG` at DSH launch | The prompt exceeded the operating system's argument limit before the agent started. | Update the bounded disclosure and stdin handoff; retain full-exposure provenance and the failed record. |
 
 Valid scientific rejection, uncertainty or a request for new data is not a schema
 failure. Do not repeatedly repair those answers until they advance a hypothesis.
