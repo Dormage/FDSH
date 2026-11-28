@@ -42,6 +42,12 @@ must complete and find the implementation aligned; a concrete blocking issue
 from any reviewer stops adoption. The harness does not use a majority vote to
 erase that issue.
 
+A `revise` decision can trigger one bounded code-repair pass: DSH receives the
+previous authored files and exact feedback, writes a new proposal, and three
+fresh contexts review it. The frozen scientific specification stays unchanged.
+An explicit protocol/data contradiction or `reject` requires a new protocol;
+it is not repaired by changing code until a reviewer approves it.
+
 The DSH handoff uses stdin and a 96 KiB UTF-8 prompt budget; discovery supplies
 the frozen task to `lab` through `--problem-file`. Bounded excerpts point to the
 permitted input view and supporting context, with sizes and hashes recorded in
@@ -63,6 +69,7 @@ two stages whose tasks can run concurrently:
 | Design revision, when needed | One amendment call followed by one control-review call; default maximum one pair. | Explicit resolution of every carried control, with protected scientific commitments unchanged. |
 | DSH authoring | One reserved slot while the coding agent writes the implementation and checker. | Code and an experiment specification bound to the frozen protocol. |
 | Implementation review | Three simultaneous calls focused on protocol fidelity, algorithm correctness and verifier/statistical validity. | All three reviews complete, with no blocking issue or veto. |
+| Code revision, when eligible | One new DSH session followed by three fresh reviews; default maximum one revision. | Unchanged scientific specification and explicit resolution of carried findings. |
 | Numerical experiment | `lab` executes the code and verifier; no planning inference is needed for the calculation. | Recorded artifacts and an actual numerical verdict, or a recorded execution failure. |
 | Interpretation | One subsequent call, including declared diagnostic images when available. | An evidence-grounded assessment and proposed next experiment. |
 
@@ -70,6 +77,12 @@ Lower values of `max_parallel` queue these calls within the configured cap.
 Schema repairs use the same slots. Scheduling several review contexts increases
 the coverage of the review; using the same model for all of them does not supply
 independent scientific confirmation.
+
+Before planning, an optional [data contract](DATA_CONTRACT.md) can enumerate
+the development colonies, graph selector and explicit width-ID join. Its
+deterministic profile exposes empty selectors, missing fields and undefined or
+insufficient width coverage before authoring. It preserves the operator's
+declared graph meaning and does not invent one from a field name.
 
 ## Resolve specific controls before execution
 
@@ -83,6 +96,7 @@ The default is:
 [research]
 image_derived_graphs = true
 max_design_revisions = 1  # 0 disables; maximum 2
+max_implementation_revisions = 1  # code repair after review; 0 disables; maximum 2
 ```
 
 An advanced candidate with missing controls, or a candidate explicitly marked
@@ -193,11 +207,16 @@ api_key_env = ""  # or the NAME of an existing environment variable
 max_parallel = 3
 timeout_s = 900
 max_tokens = 32768
+max_tokens_limit = 32768
 temperature = 0.2
 schema_retries = 2
+http_retries = 2
 
 [research]
 image_derived_graphs = true
+max_design_revisions = 1
+max_implementation_revisions = 1
+# data_contract = "data_contract.json"
 ```
 
 The client submits `/chat/completions` requests with `image_url` data blocks. A
@@ -217,8 +236,11 @@ The bootstrap does not overwrite your DSH configuration or model credentials.
 The completion budget also has to accommodate any reasoning tokens counted by
 the server. The defaults allow a longer response and a longer HTTP read than the
 original 4,096-token/180-second configuration. They are starting budgets, not a
-guarantee that every model response will finish. Keep `max_tokens` within
-128–32,768 and `timeout_s` within 1–3,600 seconds. A response ending with
+guarantee that every model response will finish. `max_tokens_limit` defaults to
+32,768; an operator can raise it explicitly within the harness ceiling of
+196,608 when the deployment supports that output budget. `max_tokens` must be
+between 128 and that configured limit. This does not auto-detect a model's
+context or output capacity. Keep `timeout_s` within 1–3,600 seconds. A response ending with
 `finish_reason=length` is incomplete even if its visible text happens to contain
 valid JSON; it is never accepted as a scientific plan. The separate `--timeout`
 option below limits DSH subprocess work, not these HTTP reads.
@@ -229,6 +251,13 @@ validation issues. Previously valid scientific fields remain fixed during
 repair. An incomplete response, a refusal or a transport failure does not enter
 automatic schema repair. All attempts stay in the transcript, and repairs use
 the same three inference slots as initial calls.
+
+Transport retries are separate: `http_retries` allows 0–2 additional attempts
+for explicit 429/500/502/503 responses, with bounded backoff and receipts for
+each attempt. Read timeouts, 504, refusals and incomplete responses are not
+automatically retried. A gateway response cannot prove that its upstream work
+stopped, so the client slot cap is not an exactly-once backend guarantee. See
+[transport recovery](RECOVERY.md#transient-http-responses).
 
 For numerical experiments, use an existing scientific environment in
 `problem.toml`:
@@ -425,15 +454,18 @@ python3 discovery.py campaign --project /absolute/path/fungal-study \
 ```
 
 The cycle budget bounds candidate attempts. A full executable cycle without a
-design amendment uses eight direct model calls before repairs: three for initial planning, one for
+design amendment or code revision uses eight direct model calls before repairs: three for initial planning, one for
 adjudication, three for implementation review and one for result interpretation.
 Each completed design-amendment/review pair adds two direct calls, so the default
 one-pair budget permits ten in an executable cycle before schema repairs.
+Each eligible code revision adds one DSH authoring session and three fresh
+implementation reviews. With one design amendment and one code revision, that
+is thirteen direct calls plus the two DSH sessions' own model/tool turns.
 Early stops can use fewer calls. DSH performs its own additional tool/model turns
 inside a bounded subprocess timeout. Token usage and responses returned by the
 local endpoint are retained. Schema repair adds up to `schema_retries` calls per
-structured role, including the new design roles, so these counts are not a total
-token or request budget. There is no
+structured role, and transient HTTP responses may cause separately recorded
+transport attempts, so these counts are not a total token or request budget. There is no
 claim that a six-cycle campaign equals six statistically independent tests.
 
 The campaign stops when it reaches its budget, repeatedly fails to produce an
@@ -449,8 +481,10 @@ Each `.discovery/rounds/<id>/` contains:
 - request transcripts, endpoint responses, model settings and image references;
 - source-image packets and auditable model findings;
 - proposed hypotheses, candidate reviews and the frozen selected specification;
+- the frozen data contract and measured profile when configured;
 - source-ID mappings and the exact coding prompt;
-- the three implementation reviews, lab handoff logs and the actual attempt verdict;
+- indexed implementation reviews and prior-source feedback files for any code repairs;
+- lab handoff logs and the actual attempt verdict when execution occurred;
 - result interpretation and any snapshotted diagnostic images.
 
 API keys are read from the named environment variable and are not stored in

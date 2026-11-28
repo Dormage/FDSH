@@ -709,6 +709,8 @@ class TestDiscoveryContracts(unittest.TestCase):
                            "FDSH_TEST_KEY": "fixture-secret-do-not-log"}
                     with endpoint(state) as url, patch.dict(os.environ, env):
                         cfg = config(project, url, require_graphs=False)
+                        with cfg.open("a") as handle:
+                            handle.write("max_implementation_revisions = 0\n")
                         args = (project, cfg, project / "l0/papers/fungal_networks",
                                 "Which material allocation efficiency comparisons survive a numeric reconstruction audit?",
                                 project / "development_brief.md")

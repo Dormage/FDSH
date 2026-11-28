@@ -34,6 +34,11 @@ def role_schema(role, source_ids=(), hypotheses=(), packet=None, controls=(), ta
             "confounders", "required_data", "unit_of_analysis", "replication_plan"})
         if role == "protocol_reviser":
             schema = role_schema("proposer", source_ids=source_ids)
+            if target and "input_requirements" in target:
+                item = schema["properties"]["hypotheses"]["items"]
+                item["properties"]["input_requirements"] = {
+                    "type": "object", "enum": [target["input_requirements"]]}
+                item["required"].append("input_requirements")
             schema["properties"]["hypotheses"]["maxItems"] = 1
             schema["properties"]["hypotheses"]["items"]["properties"]["id"]["enum"] = [target["id"]]
             schema["properties"].update({
