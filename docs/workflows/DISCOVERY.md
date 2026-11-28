@@ -27,6 +27,13 @@ proceed without pretending to validate microscopy. Only one candidate advances.
 Its full scientific specification, executable parameters, scalar decision rule
 and time budget are frozen before the coding agent works on it.
 
+If that candidate has specific missing controls, the runner can ask for one
+bounded draft amendment and a fresh control review before freezing. The reviser
+must address every carried control explicitly; only the reviewer can judge its
+resolution. Earlier proposals and reviews remain intact. A control may be
+specifically inapplicable to the endpoint, but it cannot disappear from the
+record. See [design revision](#resolve-specific-controls-before-execution).
+
 With `--execute`, DSH writes the implementation and verifier. The companion
 checks protocol identity, exact parameters, decision rule and time budget,
 then runs three fresh review contexts concurrently. They examine protocol
@@ -53,6 +60,7 @@ two stages whose tasks can run concurrently:
 | --- | --- | --- |
 | Research planning | Proposer, skeptic and vision/measurement auditor run together, using up to three slots. | Validated plans, criticisms and image findings. |
 | Adjudication | One subsequent call. | An explicit disposition for every hypothesis and one eligible candidate. |
+| Design revision, when needed | One amendment call followed by one control-review call; default maximum one pair. | Explicit resolution of every carried control, with protected scientific commitments unchanged. |
 | DSH authoring | One reserved slot while the coding agent writes the implementation and checker. | Code and an experiment specification bound to the frozen protocol. |
 | Implementation review | Three simultaneous calls focused on protocol fidelity, algorithm correctness and verifier/statistical validity. | All three reviews complete, with no blocking issue or veto. |
 | Numerical experiment | `lab` executes the code and verifier; no planning inference is needed for the calculation. | Recorded artifacts and an actual numerical verdict, or a recorded execution failure. |
@@ -62,6 +70,64 @@ Lower values of `max_parallel` queue these calls within the configured cap.
 Schema repairs use the same slots. Scheduling several review contexts increases
 the coverage of the review; using the same model for all of them does not supply
 independent scientific confirmation.
+
+## Resolve specific controls before execution
+
+The planning brief states available observations and provenance. The protocol
+states the actual control procedures, inputs and outputs. Adding a reviewer's
+checklist to every future brief does not implement those controls.
+
+The default is:
+
+```toml
+[research]
+image_derived_graphs = true
+max_design_revisions = 1  # 0 disables; maximum 2
+```
+
+An advanced candidate with missing controls, or a candidate explicitly marked
+`revise` when none advances, may enter this stage. Rejected candidates,
+candidates requiring new data, and unavailable inputs are not automatically
+retried. The runner nominates one candidate, assigns stable control IDs, and
+retains newly identified controls across the bounded stages.
+
+The reviser can add controls and clarify permitted implementation, hierarchy
+and replication fields. It cannot change the hypothesis ID, statement,
+falsifier, primary endpoint, baseline, decision rule, executable parameters,
+runtime or stopping rule. Existing control and required-data entries remain.
+If these commitments need to change, the reviser must abstain and explain the
+need for a new protocol. This is a scientific amendment, separate from schema
+repair.
+
+The subsequent reviewer sees the original critiques, amended candidate and
+every carried control. Each control needs an explicit assessment tied to named
+protocol fields. Clearing `missing_controls` alone cannot advance an unresolved
+check. Missing evidence, an unhandled fatal risk, image-QC or graph-binding
+problems, and an exhausted revision budget still prevent execution. Review
+agreement assesses a design; it does not establish that its controls succeeded.
+
+The round keeps `proposer.json` and `adjudication.json` unchanged, then adds
+`protocol_reviser_01.json`, `control_adjudicator_01.json` and
+`design_revision_01.json` when this stage runs. The final reviewed candidate and
+adjudication appear in `round.json`. DSH and the implementation reviewers receive
+the final control assessments with the frozen protocol.
+
+The design budget and planning-policy text are frozen in `settings.json`.
+Planning resume reuses accepted stage checkpoints and cannot increase that
+round's budget. Old rounds without a design budget retain zero; completed rounds
+are not reopened. Candidate-specific controls and reasons from older
+`adjudication.json` files now enter later cycles' history automatically.
+
+Static observations can support structural comparisons, declared graph models,
+algorithm tests and uncertainty audits. Actual flow, causal growth or biological
+damage-tolerance claims need their corresponding evidence. Sensitivity or
+disagreement may be an informative outcome; a protocol need not promise stable
+or favorable results to run. The [control-review note](../research/CONTROL_REVIEW.md)
+and [example study brief](../research/examples/fungal_development_brief.md)
+explain these distinctions for the reported fungal dataset.
+
+To test DSH itself before spending research-planning calls, use the separate
+[launch and tool-writing diagnostic](DSH_PROBE.md).
 
 Later cycles receive earlier hypotheses, failures, numerical results and proposed
 next tests. They may revise an algorithm or choose a different explanation, but
@@ -358,13 +424,16 @@ python3 discovery.py campaign --project /absolute/path/fungal-study \
   --cycles 6 --max-stalled 2 --dsh-profile headless --timeout 900 --execute
 ```
 
-The cycle budget bounds candidate attempts. A full executable cycle uses eight
-direct model calls before repairs: three for initial planning, one for
+The cycle budget bounds candidate attempts. A full executable cycle without a
+design amendment uses eight direct model calls before repairs: three for initial planning, one for
 adjudication, three for implementation review and one for result interpretation.
+Each completed design-amendment/review pair adds two direct calls, so the default
+one-pair budget permits ten in an executable cycle before schema repairs.
 Early stops can use fewer calls. DSH performs its own additional tool/model turns
 inside a bounded subprocess timeout. Token usage and responses returned by the
 local endpoint are retained. Schema repair adds up to `schema_retries` calls per
-structured role, so eight is not a total token or request budget. There is no
+structured role, including the new design roles, so these counts are not a total
+token or request budget. There is no
 claim that a six-cycle campaign equals six statistically independent tests.
 
 The campaign stops when it reaches its budget, repeatedly fails to produce an

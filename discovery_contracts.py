@@ -26,7 +26,32 @@ def obj(properties, required=None, **extra):
             "required": list(properties) if required is None else required, **extra}
 
 
-def role_schema(role, source_ids=(), hypotheses=(), packet=None):
+def role_schema(role, source_ids=(), hypotheses=(), packet=None, controls=(), target=None):
+    if role in ("protocol_reviser", "control_adjudicator"):
+        ids = [control["id"] for control in controls]
+        fields = sorted(set(target or {}) | {
+            "negative_controls", "robustness_checks", "algorithm_outline", "computational_budget",
+            "confounders", "required_data", "unit_of_analysis", "replication_plan"})
+        if role == "protocol_reviser":
+            schema = role_schema("proposer", source_ids=source_ids)
+            schema["properties"]["hypotheses"]["maxItems"] = 1
+            schema["properties"]["hypotheses"]["items"]["properties"]["id"]["enum"] = [target["id"]]
+            schema["properties"].update({
+                "change_summary": text(20),
+                "control_responses": {"type": "array", "x-id-field": "control_id", "x-required-ids": ids,
+                    "items": obj({"control_id": text(enum=ids),
+                                  "disposition": text(enum=["addressed", "not_applicable", "requires_new_data"]),
+                                  "justification": text(20), "protocol_fields": strings(True, items=text(enum=fields))})}})
+            schema["required"].extend(["change_summary", "control_responses"])
+        else:
+            schema = role_schema("adjudicator", hypotheses=hypotheses)
+            schema["properties"]["control_checks"] = {
+                "type": "array", "x-id-field": "control_id", "x-required-ids": ids,
+                "items": obj({"control_id": text(enum=ids),
+                              "status": text(enum=["resolved", "unresolved", "needs_new_data"]),
+                              "justification": text(20), "protocol_fields": strings(True, items=text(enum=fields))})}
+            schema["required"].append("control_checks")
+        return schema
     if role == "proposer":
         fields = {key: text(10) for key in (
             "statement", "mechanism", "prediction", "falsifier", "unit_of_analysis",

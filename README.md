@@ -43,8 +43,16 @@ DSH tasks are sent through stdin with bounded prompt excerpts; complete permitte
 inputs remain available to its tools. Large datasets do not need to fit in a
 command-line argument. See the recovery guide for the `E2BIG` migration.
 
+Candidate-specific missing controls can enter one bounded design revision and
+a fresh control review before the protocol is frozen. Original proposals and
+critiques remain available, and unresolved controls still stop execution. A
+separate DSH diagnostic can check launch and file writing without approving a
+research hypothesis.
+
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
 - [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
+- [Check DSH launch and file writing](docs/workflows/DSH_PROBE.md)
+- [Interpreting controls and the corrected example brief](docs/research/CONTROL_REVIEW.md)
 - [21-source fungal network corpus](docs/corpus/fungal_networks/README.md)
 - [Discovery questions and experiment programme](docs/research/README.md)
 - [Graph contract and representation checks](docs/research/GRAPH_CONTRACT.md)

@@ -18,11 +18,11 @@ error message to 86,400 seconds while leaving its condition at 7,200. Keep a
 record of that patch before taking the updated branch. The runtime condition and
 message must agree; increasing a message alone cannot change a budget.
 
-The original discovery PR has been merged. The prompt-size and stdin fixes are
-on the follow-up branch `fix/bounded-discovery-prompts`, based on current `main`.
-Fetching the old `research/fungal-discovery-evidence` branch is insufficient for
-this follow-up. For the paths in the handoff, when creating the new local branch
-for the first time:
+The discovery and prompt-transport PRs have been merged. The current follow-up
+branch is `fix/revise-missing-controls`, based on `main`; it adds bounded design
+revision and a separate DSH diagnostic. Fetching an older research or transport
+branch is insufficient for this follow-up. For the paths in the handoff, when
+creating the new local branch for the first time:
 
 ```bash
 harness_dir=/home/dormage/Documents/Research/FDSH-work
@@ -30,9 +30,9 @@ study_dir=/home/dormage/Documents/Research/FungiDSH/study
 git -C "$harness_dir" status --short
 git -C "$harness_dir" diff -- discovery.py
 git -C "$harness_dir" stash push -m "Preserve local discovery budget patch before recovery update" -- discovery.py
-git -C "$harness_dir" fetch origin main fix/bounded-discovery-prompts
-git -C "$harness_dir" switch --create fix/bounded-discovery-prompts \
-  --track origin/fix/bounded-discovery-prompts
+git -C "$harness_dir" fetch origin main fix/revise-missing-controls
+git -C "$harness_dir" switch --create fix/revise-missing-controls \
+  --track origin/fix/revise-missing-controls
 ```
 
 This preserves the reported edit in Git's stash and switches the existing
@@ -61,6 +61,7 @@ schema_retries = 2
 
 [research]
 image_derived_graphs = true
+max_design_revisions = 1
 ```
 
 These endpoint values come from the operator's configuration. The repository
@@ -217,14 +218,68 @@ The new cycle must still pass the normal scientific and implementation reviews.
 Do not delete old attempts or change the scientific decision rule merely to
 make a repeated run advance.
 
+## Recover from unresolved candidate controls
+
+The reported round `r20261128T113917-88557176` completed its four planning calls
+without schema repair, but H1 still had four `missing_controls`. The resulting
+`needs_revision_or_data` status is a scientific-design stop. It did not call
+DSH, did not test stdin, and did not execute a numerical experiment. An empty
+`retry_of_launch_failures` is expected for a different protocol.
+
+The runner now retains each candidate's missing controls, reasons and risk
+responses in the history supplied to later cycles. A generic blocker saying
+only that required controls were missing was insufficient feedback. Existing
+completed rounds can supply this information from their `adjudication.json`
+without rewriting them.
+
+New rounds may make one bounded design amendment followed by a fresh control
+review before freezing. The `[research].max_design_revisions` setting defaults
+to 1, accepts 0 to disable it, and is capped at 2. The value is frozen for that
+round. Each completed amendment/review pair costs two additional direct model
+calls; it does not repeat the three initial research roles. It is distinct from
+schema repair and does not change protected hypotheses, endpoints, decision
+rules, parameters or stopping rules. The normal scientific gates remain.
+
+Do not paste those four controls into the brief as mandatory operations for
+every future experiment. Use the
+[corrected example brief](../research/examples/fungal_development_brief.md) and
+[scoped explanation](../research/CONTROL_REVIEW.md) to review the study's data
+description. In particular, unknown plate identity does not establish colony
+independence, unit conversion is not independent measurement validation, and
+human QC can retain ambiguous/localized observations without becoming a
+biological replicate. A sensitivity audit is allowed to find instability.
+Conditional simulations and structural graph studies can be legitimate; their
+claims must remain within the observations and model assumptions.
+
+The completed round above is not reopened by `resume`. After updating the study
+brief as appropriate, start a new round. If a control requires unavailable data
+or a change to a protected scientific commitment, the limited amendment stops
+and explains why a new protocol is needed. The design budget cannot be reset by
+repeatedly resuming an incomplete planning stage.
+
+To exercise the DSH launch path first, use the separate diagnostic:
+
+```bash
+python3 "$harness_dir/tools/check_dsh.py" \
+  --project "$study_dir" --profile headless --timeout 900
+```
+
+This is one DSH session, which may involve multiple model/tool turns. It uses
+the production stdin handoff in an empty temporary workspace, verifies an
+exact UTF-8 file written by the agent, and records `diagnostic_not_science`.
+It supplies no study data and creates no scientific attempt. A pass checks
+launch and tool writing; it does not validate vision, fungal analysis or the
+whole execution pipeline. See [DSH diagnostic details](DSH_PROBE.md).
+
 ## How the three inference slots are used
 
 The runner uses three concurrent roles at two points in an executable cycle:
 
 1. The proposer, skeptic and vision/measurement auditor examine the study in
    separate contexts at the same time.
-2. After a subsequent adjudication call freezes one candidate, DSH writes the
-   implementation and verifier while holding one reserved inference slot.
+2. A subsequent adjudication selects a candidate; any permitted design
+   amendment and control review follow sequentially before freezing. DSH then
+   writes the implementation and verifier while holding one reserved slot.
 3. Three fresh contexts review the generated source concurrently, focusing on
    protocol fidelity, algorithm correctness and verifier/statistical validity.
 4. If all three reviews complete without a blocking issue, `lab` runs the
@@ -237,10 +292,12 @@ started clients do not participate in the runner's file-lock pool. Adjudication
 and interpretation follow their inputs, so they do not start while those inputs
 are still being produced.
 
-A full cycle has eight direct calls before repairs: three initial roles, one
-adjudicator, three source reviewers and one interpreter. DSH authoring adds its
-own bounded model/tool turns, and `schema_retries` adds up to two calls per
-structured role. This is the expected schedule, not a promise that every cycle
+A full cycle without a design amendment has eight direct calls before schema
+repairs: three initial roles, one adjudicator, three source reviewers and one
+interpreter. Each completed design amendment adds two direct calls, with one
+pair allowed by default. DSH authoring adds its own bounded model/tool turns,
+and `schema_retries` adds up to two calls per structured role. These are expected
+call counts, not a promise that every cycle
 will reach execution: a single reviewer's concrete blocking issue or veto stops
 adoption. The harness cannot overrule it with two favorable votes. These roles
 share the same model, so agreement is review evidence rather than independent
