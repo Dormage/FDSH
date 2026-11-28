@@ -1775,12 +1775,14 @@ is a reading of whatever you are shown, and the harness records it as such."""
         "Supporting sections below may have explicit presentation omissions; these are not "
         "evidence that the source material is empty.")
     if revision_context_manifest is not None:
+        compaction = revision_context_manifest["kind"] == "implementation_compaction"
         boundary += ("\nThe supplied revision_context/ directory is also part of your "
                      "authorized input. It contains prior authored artifacts and review, "
                      "not a new data partition.")
         context_access += (
-            "\n\n# Implementation revision\n"
-            f"Revision {revision_context_manifest['revision']} of the same frozen protocol "
+            ("\n\n# Implementation compaction\n" if compaction else
+             "\n\n# Implementation revision\n")
+            + f"{'Compaction' if compaction else 'Revision'} {revision_context_manifest['revision']} of the same frozen protocol "
             f"{revision_context_manifest['protocol_sha256']}.\n"
             "Read revision_context/manifest.json, frozen-protocol.json, "
             "implementation-review.json, previous-code.py, previous-verifier.py and "
@@ -1800,6 +1802,23 @@ is a reading of whatever you are shown, and the harness records it as such."""
             "the supplied revision_context/ unchanged. Do not execute the registered study "
             "or report a scientific result during this repair task. Small synthetic "
             "correctness checks remain permitted.\n")
+        if compaction:
+            context_access += (
+                "This pass repairs a measured source-size failure before model review. "
+                "Read the source-budget report in implementation-review.json and rewrite "
+                "the scripts smaller while preserving their registered computation. Keep "
+                "every carried review finding visible and address its actual defect; a size "
+                "reduction is not evidence that a correctness finding has been resolved. "
+                "Do not add new controls, new scientific requirements, general-purpose "
+                "frameworks or speculative defensive branches. Retain checks required by "
+                "the declared contract, including relevant ID joins, units, finite values, "
+                "coverage and exact correctness cases. Preserve independent endpoint "
+                "recomputation in the verifier; do not replace it with trust in derive.py's "
+                "answer. Prefer a small number of named functions and straightforward "
+                "algorithms. Do not minify, pack multiple operations onto long lines, use "
+                "dynamic execution, or move executable logic into hidden helper files to "
+                "evade the review budget. If faithful readable code cannot fit, abstain "
+                "and explain instead of weakening the protocol.\n")
 
     def assemble(rendered):
         return f"""You are the experiment proposer for a research harness. A machine consumes your
@@ -2535,7 +2554,7 @@ def load_revision_context(directory: Path) -> tuple:
     manifest = object_from("manifest.json")
     if (set(manifest) != {"schema_version", "kind", "round", "revision", "protocol_sha256", "files"}
             or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
-            or manifest["kind"] != "implementation_revision"
+            or manifest["kind"] not in ("implementation_revision", "implementation_compaction")
             or not isinstance(manifest["round"], str)
             or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", manifest["round"])
             or type(manifest["revision"]) is not int or not 1 <= manifest["revision"] <= 2

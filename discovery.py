@@ -44,6 +44,8 @@ from urllib.request import Request, urlopen
 from discovery_contracts import (CONTRACT_VERSION, changed_valid_fields,
                                  issues as contract_issues, role_schema)
 from discovery_preflight import PreflightError, check as setup_check
+from discovery_budget import (SourceBudgetError, budget_prompt, inspect_sources,
+                              read_review_sources, repair_prompt)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -752,6 +754,9 @@ def model_config(path):
     implementation_revisions = research.get("max_implementation_revisions", 1)
     if type(implementation_revisions) is not int or not 0 <= implementation_revisions <= 2:
         raise ContractError("research.max_implementation_revisions must be an integer from 0 to 2")
+    compactions = research.get("max_implementation_compactions", 1)
+    if type(compactions) is not int or not 0 <= compactions <= 2:
+        raise ContractError("research.max_implementation_compactions must be an integer from 0 to 2")
     data_contract = research.get("data_contract")
     if data_contract is not None and (not isinstance(data_contract, str) or not data_contract.strip()):
         raise ContractError("research.data_contract must be a nonempty project-relative JSON path")
@@ -762,6 +767,7 @@ def model_config(path):
             "timeout_s": timeout, "max_tokens": tokens, "temperature": temperature,
             "image_derived_graphs": requires_vision, "schema_retries": retries,
             "max_design_revisions": revisions, "max_implementation_revisions": implementation_revisions,
+            "max_implementation_compactions": compactions,
             "max_tokens_limit": token_limit, "http_retries": http_retries,
             **({"data_contract": data_contract} if data_contract is not None else {})}
 
@@ -1820,8 +1826,12 @@ def resume_round(project, round_id, config_path=None, execute=False, dsh_profile
         implementation_limit = settings.get("max_implementation_revisions", 0)
         if type(implementation_limit) is not int or not 0 <= implementation_limit <= 2:
             raise ContractError("frozen implementation revision budget is invalid")
+        compaction_limit = settings.get("max_implementation_compactions", 0)
+        if type(compaction_limit) is not int or not 0 <= compaction_limit <= 2:
+            raise ContractError("frozen implementation compaction budget is invalid")
         config = {**config, "max_design_revisions": revision_limit,
-                  "max_implementation_revisions": implementation_limit}
+                  "max_implementation_revisions": implementation_limit,
+                  "max_implementation_compactions": compaction_limit}
         for key in ("base_url", "name", "temperature", "image_derived_graphs"):
             if settings.get(key) != config.get(key):
                 raise ContractError(f"resume cannot change scientific/model setting {key}; start a new round")
@@ -1867,6 +1877,122 @@ def resume_round(project, round_id, config_path=None, execute=False, dsh_profile
         except Exception as exc:
             record_round_failure(project, destination, exc)
             raise ContractError(f"{destination.name}: {exc}; all attempts retained in {destination}") from exc
+
+
+def recover_implementation(project, round_id, config_path=None, execute=False,
+                           dsh_profile="headless", timeout=900):
+    """One explicit size-only continuation of a proved legacy pre-review failure."""
+    from discovery_size_recovery import load_legacy_size_failure
+    if type(timeout) is not int or timeout < 1:
+        raise ContractError("authoring timeout must be a positive integer")
+    project = Path(project).resolve()
+    config = model_config(config_path or project / "discovery.toml")
+    with project_lock(project) as state:
+        rounds = (state / "rounds").resolve()
+        supplied = Path(round_id)
+        destination = supplied.resolve() if supplied.is_absolute() else contained(rounds, str(supplied))
+        if destination.parent != rounds or not destination.is_dir():
+            raise ContractError("recovery must name an existing round in this project's .discovery/rounds")
+        record = read_json(destination / "round.json")
+        if "max_implementation_compactions" in record:
+            raise ContractError("new rounds already have a frozen compaction budget; recovery cannot reset it")
+        saved = load_legacy_size_failure(project, destination, record, check_binding=check_binding)
+        inputs = read_json(destination / "inputs.json")
+        if inputs.get("contract_version") != CONTRACT_VERSION:
+            raise ContractError("round response contract changed; size recovery is unavailable")
+        for name, sha in inputs["files"].items():
+            if file_hash(contained(destination, name)) != sha:
+                raise ContractError("frozen round input changed: " + name)
+            saved["evidence_files"][(destination / name).relative_to(project).as_posix()] = sha
+        settings = read_json(destination / "settings.json")
+        if settings.get("max_implementation_revisions", 0) != record.get("max_implementation_revisions", 0):
+            raise ContractError("frozen correctness revision budget changed")
+        for key in ("base_url", "name", "temperature", "image_derived_graphs"):
+            if settings.get(key) != config.get(key):
+                raise ContractError("size recovery cannot change model/scientific setting " + key)
+        if saved["started"].get("agent", {}).get("profile") != dsh_profile:
+            raise ContractError("size recovery must use the original DSH profile")
+        config = {**config, "max_design_revisions": settings.get("max_design_revisions", 0),
+                  "max_implementation_revisions": record.get("max_implementation_revisions", 0),
+                  "max_implementation_compactions": 1}
+        packet_path = destination / "packet/packet.json" if settings.get("images_supplied") else None
+        packet = validate_packet(packet_path) if packet_path else None
+        environment = read_json(destination / "preflight.json")
+        data_profile = read_json(destination / "data_profile.json") if record.get("data_contract") else None
+        context = planning_context(settings["question"], (destination / "brief.md").read_text(encoding="utf-8"),
+                                   read_json(destination / "retrieval.json"), read_json(destination / "history.json"),
+                                   packet, environment, planning_policy=settings.get("planning_policy"),
+                                   data_profile=data_profile)
+        if digest(context) != inputs["context_sha256"]:
+            raise ContractError("frozen planning context changed")
+        check_frozen_data_profile(project, destination, record)
+        check_frozen_visual_graphs(project, destination, record)
+        if data_profile is not None and digest(prepare_data_profile(project, destination / "data_contract.json")) != digest(data_profile):
+            raise ContractError("registered data profile or permitted view changed")
+        loader = importlib.machinery.SourceFileLoader("fdsh_size_recovery_lab", str(ROOT / "lab"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        module.configure_project(project)
+        try:
+            with module.project_lock():
+                lock, _ = module.verify_l0()
+                if canonical(module.problem_profile()) != canonical(saved["started"]["profile"]):
+                    raise ContractError("lab problem profile changed since authoring")
+        except SystemExit as exc:
+            raise ContractError("size recovery requires unchanged frozen lab inputs") from exc
+        manifest_path = project / ".lab/proposals" / saved["proposal"]["proposal"] / "input_manifest.json"
+        manifest = read_json(manifest_path)
+        if (manifest.get("exposure") != "full" or manifest.get("view") != saved["started"].get("view", {}).get("manifest")
+                or {rel: row.get("sha256") for rel, row in manifest["files"].items()} != lock["files"]
+                or {rel: {key: value for key, value in row.items() if key != "sha256"}
+                    for rel, row in manifest["files"].items()} != saved["started"].get("disclosure")):
+            raise ContractError("original authoring inputs no longer match the frozen L0 and disclosure")
+        for path in (manifest_path, destination / "inputs.json", project / "problem.toml", project / ".lab/l0.lock"):
+            saved["evidence_files"][path.relative_to(project).as_posix()] = file_hash(path)
+        try:
+            current_setup = setup_check(project, {**config, **({"api_key_env": ""} if not execute else {})},
+                                        packet_path, execute)
+        except PreflightError as exc:
+            raise ContractError(str(exc)) from exc
+        if canonical(current_setup.get("execution")) != canonical(environment.get("execution")):
+            raise ContractError("declared execution environment changed since planning")
+        receipt = {"kind": "legacy_implementation_size_recovery", "round": record["round"],
+                   "proposal": saved["proposal"]["proposal"], "protocol_sha256": record["protocol_sha256"],
+                   "correctness_revision": saved["revision"],
+                   "correctness_revision_limit": record.get("max_implementation_revisions", 0),
+                   "granted_compactions": 1, "source_budget": saved["source_budget"],
+                   "evidence_files": saved["evidence_files"],
+                   "ledger_sha256": saved["ledger_sha256"], "ledger_bytes": saved["ledger_bytes"],
+                   "scientific_verdict": None}
+        if not execute:
+            return {**receipt, "eligible": True, "executed": False,
+                    "next_step": "Use the same command with --execute to consume the single recorded compaction grant."}
+        # Claim once before starting a process. An interrupted recovery cannot
+        # reset either authoring budget or replay a possible scientific attempt.
+        write_new(destination / "implementation_recovery_started.json", {
+            **receipt, "created_at": stamp(), "model_config": config,
+            "dsh_profile": dsh_profile, "timeout_s": timeout, "preflight": current_setup})
+        append_event(project, {"event": "implementation_size_recovery_started", "round": record["round"],
+                               "proposal": receipt["proposal"], "protocol_sha256": record["protocol_sha256"]})
+        try:
+            continuation_record = {**record, "max_implementation_compactions": 1}
+            client = ModelClient(config, destination / "calls")
+            result = execute_in_lab(project, destination, continuation_record, dsh_profile, timeout, client,
+                                    recovery_state=saved)
+            result["size_recovery"] = {key: receipt[key] for key in (
+                "proposal", "correctness_revision", "correctness_revision_limit", "granted_compactions")}
+            write_new(destination / "execution.json", result)
+            write_new(destination / "postmortem.json", interpret_execution(client, project, continuation_record, result))
+            write_new(destination / "implementation_recovery_finished.json", {
+                "created_at": stamp(), "status": result["status"], "tested": result["tested"],
+                "execution_sha256": file_hash(destination / "execution.json")})
+            append_event(project, {"event": "implementation_size_recovery_finished", "round": record["round"],
+                                   "status": result["status"], "tested": result["tested"]})
+            return {"round": str(destination), "status": result["status"], "executed": True,
+                    "tested": result["tested"], "execution_file": str(destination / "execution.json")}
+        except Exception as exc:
+            record_round_failure(project, destination, exc)
+            raise ContractError(f"{destination.name}: recovery stopped: {exc}; original artifacts and the consumed grant are retained") from exc
 
 
 def save_stage_output(destination, name, output):
@@ -2165,6 +2291,7 @@ def _continue_round(project, destination, config, context, retrieval, history, p
               "measurement_audit_with_uncertain_images": bool(measurement_audit and packet),
               "protocol_sha256": digest(selected) if selected else None,
               "max_implementation_revisions": config.get("max_implementation_revisions", 0),
+              "max_implementation_compactions": config.get("max_implementation_compactions", 0),
               "retry_of_launch_failures": retry_of if not blocks else [],
               "adjudication": adjudication, "design_revisions": design_revisions}
     if data_profile is not None:
@@ -2213,6 +2340,7 @@ def execution_prompt(record, outputs, mapping=None):
             "a positive result. Use only declared data. If required data or packages are unavailable, "
             "abstain. Do not manufacture images, graph measurements, replication units or p-values.\n\n"
             + canonical(selected)
+            + "\n\n" + budget_prompt()
             + "\n\nSource IDs map to the lab's prior-art claim IDs as follows. In [prior].nearest, "
               "use the kc-* IDs, not the FNG-* source IDs:\n" + canonical(mapping or {})
             + "\n\nSet [claim].statement and [claim].falsifier verbatim to the values above. "
@@ -2346,6 +2474,38 @@ def _implementation_revision_context(destination, revision, record, proposal_dir
     return context
 
 
+def _implementation_compaction_context(destination, compaction, record, proposal_dir,
+                                       spec, receipt, size_report, reviews):
+    """Carry full oversized sources by file, without calling them reviewed evidence."""
+    _verify_reviewed_implementation(proposal_dir, spec, receipt)
+    contents = {
+        "previous-code.py": contained(proposal_dir, spec["code"]).read_bytes(),
+        "previous-verifier.py": contained(proposal_dir, spec["verifier"]).read_bytes(),
+        "previous-spec.toml": (Path(proposal_dir) / "experiment.toml").read_bytes(),
+        "frozen-protocol.json": (canonical(record["selected_hypothesis"]) + "\n").encode("utf-8"),
+        "implementation-review.json": (canonical({
+            "status": "source_budget_exceeded_before_model_review", "size_report": size_report,
+            "reviews": reviews, "carried_findings": reviews[-1]["carried_findings"] if reviews else [],
+            "instruction": repair_prompt(size_report)}) + "\n").encode("utf-8"),
+    }
+    for key, filename in (("code", "previous-code.py"), ("verifier", "previous-verifier.py")):
+        if hashlib.sha256(contents[filename]).hexdigest() != receipt["reviewed_sources"][key]:
+            raise ContractError("source changed while preparing compaction context")
+    if hashlib.sha256(contents["previous-spec.toml"]).hexdigest() != receipt["reviewed_spec_file_sha256"]:
+        raise ContractError("specification changed while preparing compaction context")
+    manifest = {"schema_version": 1, "kind": "implementation_compaction", "round": record["round"],
+                "revision": compaction, "protocol_sha256": record["protocol_sha256"],
+                "files": {name: hashlib.sha256(body).hexdigest() for name, body in contents.items()}}
+    contents["manifest.json"] = (canonical(manifest) + "\n").encode("utf-8")
+    if any(len(body) > 512 * 1024 for body in contents.values()) or sum(map(len, contents.values())) > 1024 * 1024:
+        raise SourceBudgetError("full source and review context exceed the bounded file handoff; no source was truncated")
+    context = Path(destination) / f"implementation_compaction_{compaction:02d}"
+    context.mkdir(exist_ok=False)
+    for name, body in contents.items():
+        (context / name).write_bytes(body)
+    return context
+
+
 def check_frozen_data_profile(project, destination, record):
     """A newly re-locked input version cannot inherit earlier eligibility facts."""
     if not record.get("data_contract"):
@@ -2366,15 +2526,8 @@ def check_frozen_data_profile(project, destination, record):
             raise ContractError("profiled input changed after data inspection: " + relative)
 
 
-def execute_in_lab(project, destination, record, profile, timeout, client=None):
-    """Use lab's existing proposer/executor; never execute code returned by chat JSON."""
-    ledger = Path(project) / ".lab" / "ledger.jsonl"
-    if not (Path(project) / ".lab" / "l0.lock").is_file():
-        raise ContractError("initialize and check the lab project before using --execute")
-    selected = record["selected_hypothesis"]
-    if "execution_parameters" not in selected or "decision" not in selected:
-        return {"status": "missing_executable_contract", "tested": False,
-                "problems": ["freeze execution_parameters and a decision rule before generating code"]}
+def check_frozen_visual_graphs(project, destination, record):
+    """Check original visual evidence before authoring or claiming a recovery grant."""
     if record.get("image_derived_graphs"):
         packet = validate_packet(Path(destination) / "packet" / "packet.json")
         locked = read_json(Path(project) / ".lab" / "l0.lock")
@@ -2385,10 +2538,34 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None):
             if (not rel or locked["files"].get(rel) != graph.get("sha256")
                     or file_hash(contained(l0, rel)) != graph["sha256"]):
                 raise ContractError("visually reviewed graph does not match the locked L0 graph")
+
+
+def execute_in_lab(project, destination, record, profile, timeout, client=None, *, recovery_state=None):
+    """Use lab's existing proposer/executor; never execute code returned by chat JSON."""
+    ledger = Path(project) / ".lab" / "ledger.jsonl"
+    if not (Path(project) / ".lab" / "l0.lock").is_file():
+        raise ContractError("initialize and check the lab project before using --execute")
+    selected = record["selected_hypothesis"]
+    if "execution_parameters" not in selected or "decision" not in selected:
+        return {"status": "missing_executable_contract", "tested": False,
+                "problems": ["freeze execution_parameters and a decision rule before generating code"]}
+    check_frozen_visual_graphs(project, destination, record)
     def events():
         return [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()] if ledger.exists() else []
+    def verify_recovery_evidence():
+        if not recovery_state:
+            return
+        for relative, expected in recovery_state["evidence_files"].items():
+            if file_hash(contained(project, relative)) != expected:
+                raise ContractError("original size-recovery evidence changed: " + relative)
+        with ledger.open("rb") as handle:
+            prefix = handle.read(recovery_state["ledger_bytes"])
+        if hashlib.sha256(prefix).hexdigest() != recovery_state["ledger_sha256"]:
+            raise ContractError("original lab ledger prefix changed during size recovery")
+    verify_recovery_evidence()
     command = [sys.executable, str(ROOT / "lab"), "--project", str(project)]
     def invoke(tag, args):
+        verify_recovery_evidence()
         check_frozen_data_profile(project, destination, record)
         budget = 2 * selected["execution_parameters"]["runtime_seconds"] + 120 if tag == "run" else timeout * 4 + 120
         try:
@@ -2401,6 +2578,7 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None):
             raise ContractError(f"lab {tag} exceeded its {budget}s budget; process group stopped without a verdict") from exc
         write_new(Path(destination) / f"lab-{tag}.json", {"args": args, "returncode": proc.returncode,
                                                          "stdout": proc.stdout, "stderr": proc.stderr})
+        verify_recovery_evidence()
         if proc.returncode and tag != "run":
             raise ContractError(f"lab {tag} failed; see lab-{tag}.json")
         return proc
@@ -2410,29 +2588,45 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None):
     limit = record.get("max_implementation_revisions", 0)
     if type(limit) is not int or not 0 <= limit <= 2:
         raise ContractError("frozen implementation revision budget must be an integer from 0 to 2")
+    compaction_limit = record.get("max_implementation_compactions", 0)
+    if type(compaction_limit) is not int or not 0 <= compaction_limit <= 2:
+        raise ContractError("frozen implementation compaction budget must be an integer from 0 to 2")
     if digest(selected) != record["protocol_sha256"]:
         raise ContractError("frozen discovery protocol hash changed before implementation")
-    reviews, implementation_history, reviewed_proposals = [], [], []
-    original_spec = previous_spec = previous_dir = previous_review = None
+    recovery_state = recovery_state or {}
+    reviews = list(recovery_state.get("reviews", []))
+    implementation_history = list(recovery_state.get("implementation_history", []))
+    protected_proposals = list(recovery_state.get("reviewed_proposals", []))
+    original_spec = (canonical(recovery_state["original_spec"]) if recovery_state else None)
+    previous_review = reviews[-1] if reviews else None
+    last_receipt = previous_review
     revision_context = None
-    for revision in range(limit + 1):
-        before = {e.get("proposal") for e in events() if e.get("event") == "proposal_started"}
-        args = ["propose", "--problem-file", str(Path(destination) / "lab_question.txt"),
-                "--profile", profile, "--timeout", str(timeout), "--exposure", "full"]
-        tag = "propose" if revision == 0 else f"propose-revision-{revision:02d}"
-        if revision_context is not None:
-            args += ["--revision-context", str(revision_context)]
-        with endpoint_slot(client.config):
-            # DSH uses one reserved slot, including any bounded code repair.
-            invoke(tag, args)
-        for old_dir, old_spec, old_review in reviewed_proposals:
+    revision = recovery_state.get("revision", 0)
+    pending_saved_proposal = recovery_state.get("proposal")
+    compactions, active_compaction = 0, 0
+    while revision <= limit:
+        if pending_saved_proposal is not None:
+            proposal, pending_saved_proposal = pending_saved_proposal, None
+        else:
+            before = {e.get("proposal") for e in events() if e.get("event") == "proposal_started"}
+            args = ["propose", "--problem-file", str(Path(destination) / "lab_question.txt"),
+                    "--profile", profile, "--timeout", str(timeout), "--exposure", "full"]
+            tag = (f"propose-compaction-{active_compaction:02d}" if active_compaction else
+                   "propose" if revision == 0 else f"propose-revision-{revision:02d}")
+            if revision_context is not None:
+                args += ["--revision-context", str(revision_context)]
+            with endpoint_slot(client.config):
+                # DSH uses one reserved slot, including any bounded code repair.
+                invoke(tag, args)
+            finished = [e for e in events() if e.get("event") == "proposal_finished" and e.get("proposal") not in before]
+            if len(finished) != 1:
+                raise ContractError("could not identify exactly one new lab proposal")
+            proposal = finished[0]
+        for old_dir, old_spec, old_review in protected_proposals:
             _verify_reviewed_implementation(old_dir, old_spec, old_review)
-        finished = [e for e in events() if e.get("event") == "proposal_finished" and e.get("proposal") not in before]
-        if len(finished) != 1:
-            raise ContractError("could not identify exactly one new lab proposal")
-        proposal = finished[0]
         stage = {"revision": revision, "proposal": proposal["proposal"],
-                 "proposal_status": proposal["status"], "protocol_sha256": record["protocol_sha256"]}
+                 "proposal_status": proposal["status"], "protocol_sha256": record["protocol_sha256"],
+                 "compaction": active_compaction}
         implementation_history.append(stage)
         if proposal["status"] != "valid":
             return {"status": proposal["status"], "proposal": proposal["proposal"],
@@ -2448,15 +2642,52 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None):
         elif canonical(_implementation_spec_commitments(spec)) != original_spec:
             raise ContractError("implementation revision changed the frozen experiment specification; "
                                 "only code/verifier paths may change")
-        if previous_review is not None and all(
-                file_hash(contained(spec_path.parent, spec[key])) == previous_review["reviewed_sources"][key]
-                for key in ("code", "verifier")):
+        size_report = inspect_sources(spec_path.parent, spec)
+        suffix = f"_compaction_{active_compaction:02d}" if active_compaction else ""
+        size_file = f"implementation_size_{revision:02d}{suffix}.json"
+        write_new(Path(destination) / size_file, {**size_report, **stage, "spec_sha256": spec_file_sha})
+        stage.update(size_file=size_file, spec_sha256=spec_file_sha,
+                     source_sizes={key: value["bytes"] for key, value in size_report["sources"].items()})
+        receipt = {"reviewed_sources": {key: value["sha256"] for key, value in size_report["sources"].items()},
+                   "reviewed_spec_file_sha256": spec_file_sha}
+        protected_proposals.append((spec_path.parent, spec, receipt))
+        unchanged = last_receipt is not None and all(
+                size_report["sources"][key]["sha256"] == last_receipt["reviewed_sources"][key]
+                for key in ("code", "verifier"))
+        repeated_review = next((old for old in reviews if all(
+            size_report["sources"][key]["sha256"] == old["reviewed_sources"][key]
+            for key in ("code", "verifier"))), None)
+        if unchanged or repeated_review is not None:
             stage["repair_stop_reason"] = "implementation_unchanged"
-            write_new(Path(destination) / "implementation_review.json", previous_review)
-            return {"status": "implementation_needs_revision", "proposal": proposal["proposal"],
+            if previous_review is not None:
+                write_new(Path(destination) / "implementation_review.json", previous_review)
+            return {"status": "implementation_size_budget_exhausted" if not size_report["within_budget"] else "implementation_needs_revision",
+                    "proposal": proposal["proposal"],
                     "tested": False, "implementation_review": previous_review,
                     "repair_stop_reason": "implementation_unchanged",
+                    "source_budget": size_report, "compactions_used": compactions,
+                    "repeated_review_revision": repeated_review.get("revision") if repeated_review else None,
                     "implementation_history": implementation_history}
+        last_receipt = receipt
+        if not size_report["within_budget"]:
+            stage["review_skipped_reason"] = "source_budget_exceeded"
+            reason = ("compaction_budget_exhausted" if compactions >= compaction_limit else
+                      "compaction_context_too_large" if not size_report["repair_context_available"] else None)
+            if reason is None:
+                try:
+                    revision_context = _implementation_compaction_context(
+                        destination, compactions + 1, record, spec_path.parent, spec, receipt, size_report, reviews)
+                except SourceBudgetError:
+                    reason = "compaction_context_too_large"
+            if reason is not None:
+                stage["repair_stop_reason"] = reason
+                return {"status": "implementation_size_budget_exhausted", "proposal": proposal["proposal"],
+                        "tested": False, "scientific_verdict": None, "source_budget": size_report,
+                        "repair_stop_reason": reason, "compactions_used": compactions,
+                        "problems": [repair_prompt(size_report)], "implementation_history": implementation_history}
+            compactions += 1
+            active_compaction = compactions
+            continue
         review = review_implementation(client, spec_path.parent, spec, record, revision=revision,
                                        previous_reviews=reviews)
         review = {**review, "reviewed_spec_file_sha256": spec_file_sha}
@@ -2464,7 +2695,6 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None):
         review_file = f"implementation_review_{revision:02d}.json"
         write_new(Path(destination) / review_file, review)
         _verify_reviewed_implementation(spec_path.parent, spec, review)
-        reviewed_proposals.append((spec_path.parent, spec, review))
         stage.update(review_file=review_file, reviewed_sources=review["reviewed_sources"],
                      review_verdict=review["verdict"], spec_sha256=file_hash(spec_path))
         blocked = review["verdict"] != "aligned" or any(review.get(key, []) for key in (
@@ -2481,9 +2711,11 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None):
             return {"status": "implementation_needs_revision", "proposal": proposal["proposal"],
                     "tested": False, "implementation_review": review, "repair_stop_reason": reason,
                     "implementation_history": implementation_history}
-        previous_dir, previous_spec, previous_review = spec_path.parent, spec, review
+        previous_review = review
         revision_context = _implementation_revision_context(
-            destination, revision + 1, record, previous_dir, spec, reviews)
+            destination, revision + 1, record, spec_path.parent, spec, reviews)
+        revision += 1
+        active_compaction = 0
     write_new(Path(destination) / "implementation_review.json", review)
     name = "discovery-" + record["round"]
     invoke("adopt", ["adopt", proposal["proposal"], "--name", name])
@@ -2513,14 +2745,10 @@ def review_implementation(client, proposal_dir, spec, record, *, revision=0, pre
     These are separate model contexts, not independent scientific replications.
     Any blocking finding prevents execution; agreement never overrules a veto.
     """
-    files = {}
-    for key in ("code", "verifier"):
-        path = contained(proposal_dir, spec[key])
-        source = path.read_bytes()
-        body = source.decode("utf-8")
-        if len(body) > 60000:
-            raise ContractError("generated script exceeds the implementation-review budget")
-        files[key] = {"sha256": hashlib.sha256(source).hexdigest(), "content": body}
+    source_budget = inspect_sources(proposal_dir, spec)
+    if not source_budget["within_budget"]:
+        raise ContractError(repair_prompt(source_budget))
+    files = read_review_sources(source_budget, proposal_dir)
     previous_reviews = previous_reviews or []
     carried = [dict(finding) for finding in previous_reviews[-1]["carried_findings"]] if previous_reviews else []
     if len(carried) > 64:
@@ -2565,7 +2793,10 @@ def review_implementation(client, proposal_dir, spec, record, *, revision=0, pre
         "stopping conditions, and independent endpoint recomputation where the protocol "
         "actually specifies them. This checklist does not prevent reporting a newly found "
         "concrete correctness defect. Do not impose an unrelated experiment or preferred "
-        "style as a blocker. If the frozen protocol is contradictory, undefined, or requires "
+        "style as a blocker. Do not demand speculative defensive frameworks or validation "
+        "for states the declared input contract excludes. Request the smallest repair that "
+        "addresses a concrete failing case while preserving necessary input checks and "
+        "independent verification. If the frozen protocol is contradictory, undefined, or requires "
         "unavailable data, put the concrete problem in protocol_blockers and reject; code "
         "revision cannot redefine that protocol. Use revise only for implementation defects "
         "that can be repaired without changing the specification. Never "
@@ -2685,6 +2916,15 @@ def review_implementation(client, proposal_dir, spec, record, *, revision=0, pre
 
 def interpret_execution(client, project, record, result):
     """Give negative results and code failures useful consequences, without grading them."""
+    if result.get("status") == "implementation_size_budget_exhausted":
+        return {"status": "technical_stop_without_model_interpretation",
+                "interpretation": {
+                    "assessment": "Generated source still exceeds the bounded review workflow, or its compaction did not change it. "
+                                  "No registered experiment was executed and there is no scientific verdict.",
+                    "evidence_ids": ["execution"],
+                    "implementation_problems": [result["repair_stop_reason"]],
+                    "scientific_limits": ["A source-size failure is not evidence for or against the hypothesis."],
+                    "next_action": "stop", "next_experiment": "Retain the proposals and size receipts; scope an auditable implementation before a new round."}}
     evidence = {"execution": {"sha256": digest(result), "content": result}}
     images = []
     if result.get("attempt"):
@@ -2861,6 +3101,7 @@ temperature = 0.2
 image_derived_graphs = true
 max_design_revisions = 1  # bounded draft amendment before protocol freeze; 0 disables
 max_implementation_revisions = 1  # fresh code proposal + three reviews; no scientific rule changes
+max_implementation_compactions = 1  # size-only authoring retry across the entire round, before review
 # data_contract = "data_contract.json"  # optional explicit colony, graph and width-join contract
 '''
 
@@ -2949,6 +3190,13 @@ def main():
     command.add_argument("--execute", action="store_true")
     command.add_argument("--dsh-profile", default="headless")
     command.add_argument("--timeout", default=900, type=int)
+    command = sub.add_parser("recover-implementation", help="inspect or consume one legacy pre-review size-failure recovery")
+    command.add_argument("--project", required=True, type=Path)
+    command.add_argument("--round", required=True)
+    command.add_argument("--config", type=Path)
+    command.add_argument("--execute", action="store_true", help="claim one compaction and continue the frozen experiment")
+    command.add_argument("--dsh-profile", default="headless")
+    command.add_argument("--timeout", default=900, type=int)
     for name, help_text in (("round", "three research roles, critique, and optional code execution"),
                             ("campaign", "repeat hypothesis, algorithm, execution and evidence-feedback cycles")):
         command = sub.add_parser(name, help=help_text)
@@ -2999,6 +3247,9 @@ def main():
                 print(json.dumps(report, indent=2, ensure_ascii=False))
         elif args.command == "resume":
             print(resume_round(args.project, args.round, args.config, args.execute, args.dsh_profile, args.timeout))
+        elif args.command == "recover-implementation":
+            print(json.dumps(recover_implementation(args.project, args.round, args.config, args.execute,
+                                                   args.dsh_profile, args.timeout), indent=2, ensure_ascii=False))
         elif args.command in ("round", "campaign"):
             project = args.project.resolve()
             kwargs = {"retrieval_limit": args.retrieval_limit, "execute": args.execute,
