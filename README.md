@@ -27,6 +27,8 @@ python3 discovery.py bootstrap --project /path/to/new-study
 # Add your development data, configure the existing model and DSH endpoint,
 # prepare an image packet, initialize lab and import the supplied corpus.
 # Complete setup is in docs/workflows/DISCOVERY.md.
+python3 discovery.py check --project /path/to/new-study \
+  --packet /path/to/qc-packet/packet.json --execute
 python3 discovery.py campaign --project /path/to/new-study \
   --question "Which allocation mechanisms make distinguishable predictions?" \
   --packet /path/to/qc-packet/packet.json --cycles 6 --execute
@@ -38,6 +40,7 @@ attempts and stops on its budget, unresolved inputs or a justified need for new
 data. A model's proposed interpretation never replaces the executor's evidence.
 
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
+- [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
 - [21-source fungal network corpus](docs/corpus/fungal_networks/README.md)
 - [Discovery questions and experiment programme](docs/research/README.md)
 - [Graph contract and representation checks](docs/research/GRAPH_CONTRACT.md)

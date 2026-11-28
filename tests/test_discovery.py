@@ -33,6 +33,8 @@ SPEC = importlib.util.spec_from_file_location("discovery_test_subject", ROOT / "
 discovery = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(discovery)
 
+REVIEW_ROLES = ("implementation_reviewer", "algorithm_reviewer", "verification_reviewer")
+
 
 def hypothesis():
     return {
@@ -100,6 +102,12 @@ class EndpointState:
         self.out_of_order = False
         self.errors = []
         self.initial_barrier = threading.Barrier(3, timeout=5)
+        self.review_barrier = None
+        self.review_responses = {}
+        self.review_finish_reasons = {}
+        self.review_calls = {role: 0 for role in REVIEW_ROLES}
+        self.active_reviews = 0
+        self.max_active_reviews = 0
         self.release_probe = None
         self.three_entered = threading.Event()
         self.six_entered = threading.Event()
@@ -120,6 +128,9 @@ class EndpointState:
         if task.startswith("Interpret this recorded experiment"):
             return "postmortem"
         if task.startswith("Review these generated scripts BEFORE execution"):
+            for role in REVIEW_ROLES:
+                if "# Review role: " + role in task:
+                    return role
             return "implementation_reviewer"
         return "probe"
 
@@ -152,7 +163,9 @@ class EndpointState:
                     "scientific_limits": ["A synthetic fixture does not establish fungal biology."],
                     "next_action": self.next_action,
                     "next_experiment": "Check the alternative predeclared reconstruction mechanism."}
-        if role == "implementation_reviewer":
+        if role in REVIEW_ROLES:
+            if role in self.review_responses:
+                return copy.deepcopy(self.review_responses[role])
             return {"verdict": "aligned", "protocol_mismatches": [], "correctness_risks": [],
                     "verification_gaps": [],
                     "reason": "The fixture computes a paired contrast and recomputes it independently."}
@@ -175,6 +188,12 @@ def endpoint(state):
                 state.requests.append({"role": role, "body": body, "raw": raw,
                                        "authorization": self.headers.get("Authorization"),
                                        "path": self.path})
+                review_ordinal = None
+                if role in REVIEW_ROLES:
+                    review_ordinal = state.review_calls[role]
+                    state.review_calls[role] += 1
+                    state.active_reviews += 1
+                    state.max_active_reviews = max(state.max_active_reviews, state.active_reviews)
                 if state.active >= 3:
                     state.three_entered.set()
                 if state.active >= 6:
@@ -184,11 +203,13 @@ def endpoint(state):
             try:
                 if role in ("proposer", "skeptic", "vision", "measurement"):
                     state.initial_barrier.wait()
+                elif role in REVIEW_ROLES and state.review_barrier is not None and review_ordinal == 0:
+                    state.review_barrier.wait()
                 elif role == "probe" and state.release_probe is not None:
                     if not state.release_probe.wait(5):
                         raise TimeoutError("probe release not signaled")
                 answer = state.response(role)
-                payload = json.dumps({"choices": [{"finish_reason": state.finish_reason,
+                payload = json.dumps({"choices": [{"finish_reason": state.review_finish_reasons.get(role, state.finish_reason),
                                                     "message": {"content": json.dumps(answer)}}]}).encode()
                 with state.lock:
                     if role in ("proposer", "skeptic", "vision", "measurement"):
@@ -205,6 +226,8 @@ def endpoint(state):
             finally:
                 with state.lock:
                     state.active -= 1
+                    if role in REVIEW_ROLES:
+                        state.active_reviews -= 1
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -363,9 +386,25 @@ class TestImageEvidence(unittest.TestCase):
         return discovery.make_packet(self.manifest, self.root / name, count=2,
                                      seed=1729, crops=1, crop_size=64)
 
+    def freeze_project(self):
+        """Execution fixtures must satisfy the same early preflight as users."""
+        graph_dir = self.project / "l0/graphs"
+        graph_dir.mkdir(parents=True)
+        for sample in self.rows:
+            shutil.copy2(self.assets / sample["graph_file"], graph_dir / sample["graph_file"])
+        for args in (("init", "--l0", "l0"),
+                     ("claims", "add", "--file", str(self.project / "l0/papers/fungal_networks/curated_claims.json"))):
+            proc = subprocess.run([sys.executable, str(ROOT / "lab"), "--project", str(self.project), *args],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def run_fixture_round(self, state, packet_path, url, *, execute=False):
         cfg = config(self.project, url)
-        with patch.dict(os.environ, {"FDSH_TEST_KEY": "fixture-secret-do-not-log"}):
+        env = {"FDSH_TEST_KEY": "fixture-secret-do-not-log"}
+        if execute:
+            agent, programs = computation_agent(self.root)
+            env.update(DSH_BIN=str(agent), FDSH_TEST_PROGRAMS=str(programs))
+        with patch.dict(os.environ, env):
             return discovery.run_round(
                 self.project, cfg, self.project / "l0/papers/fungal_networks",
                 "Which radial material allocation efficiency claims survive uncertainty?",
@@ -477,6 +516,7 @@ class TestImageEvidence(unittest.TestCase):
         for index, case in enumerate(cases):
             with self.subTest(case=case):
                 self.project = discovery.bootstrap(self.root / f"blocked-{index}")
+                self.freeze_project()
                 state = EndpointState(packet)
                 if case == "fatal":
                     state.skeptic["fatal_risks"] = ["The declared outcome is absent."]
@@ -500,6 +540,7 @@ class TestImageEvidence(unittest.TestCase):
 
     def test_failed_execution_and_diagnostic_pixels_feed_the_next_round(self):
         packet_path = self.packet()
+        self.freeze_project()
         packet = discovery.read_json(packet_path)
         run_dir = self.project / ".lab/runs/exp-fixture"
         out = run_dir / "out"
@@ -584,6 +625,124 @@ class TestImageEvidence(unittest.TestCase):
 
 
 class TestDiscoveryContracts(unittest.TestCase):
+    def test_three_implementation_reviews_overlap_on_the_same_frozen_evidence(self):
+        """The three available inferences inspect the same scripts concurrently."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proposal = root / "proposal"
+            proposal.mkdir()
+            (proposal / "derive.py").write_text('print("fixture computation")\n')
+            (proposal / "verify.py").write_text('print("fixture independent check")\n')
+            spec = {"code": "derive.py", "verifier": "verify.py",
+                    "params": {"seed": 1729, "runtime_seconds": 30},
+                    "decision": {"metric": "gap", "operator": "gt", "threshold": 0.0}}
+            record = {"round": "parallel-review-fixture", "selected_hypothesis": hypothesis()}
+            state = EndpointState()
+            state.review_barrier = threading.Barrier(3, timeout=5)
+            with endpoint(state) as url:
+                cfg = discovery.model_config(config(root, url, require_graphs=False))
+                cfg["api_key_env"] = ""
+                client = discovery.ModelClient(cfg, root / "calls")
+                result = discovery.review_implementation(client, proposal, spec, record)
+            self.assertEqual(state.max_active_reviews, 3)
+            self.assertEqual(state.max_active, 3)
+            self.assertEqual(state.review_calls, {role: 1 for role in REVIEW_ROLES})
+            self.assertEqual(len(state.requests), 3)
+            self.assertEqual(result["verdict"], "aligned")
+            self.assertEqual(set(result["reviews"]), set(REVIEW_ROLES))
+            self.assertEqual(result["status"], "model_review_not_trusted_verification")
+            self.assertEqual(result["reviewed_sources"], {
+                "code": discovery.file_hash(proposal / "derive.py"),
+                "verifier": discovery.file_hash(proposal / "verify.py")})
+            shared_evidence = []
+            for request in state.requests:
+                prompt = request["body"]["messages"][1]["content"][0]["text"]
+                evidence = prompt.split("\n# Protocol\n", 1)[1].split("\n# Exact response contract\n", 1)[0]
+                shared_evidence.append(evidence)
+                role = request["role"]
+                self.assertIn("# Review role: " + role, prompt)
+                self.assertTrue((root / "calls" / f"{role}.response.json").exists())
+                self.assertTrue((root / "calls" / f"{role}.accepted.json").exists())
+            self.assertEqual(len(set(shared_evidence)), 1)
+            self.assertIn(discovery.canonical(record), shared_evidence[0])
+            self.assertIn(discovery.canonical(spec), shared_evidence[0])
+            self.assertEqual(state.errors, [])
+
+    def test_one_implementation_reviewer_veto_or_error_prevents_adoption_and_execution(self):
+        """Two positive opinions cannot overrule a third review or missing answer."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agent, programs = computation_agent(root)
+            for case in ("veto", "finding", "error"):
+                with self.subTest(case=case):
+                    project = discovery.bootstrap(root / case)
+                    (project / "l0/pairs.csv").write_text(
+                        "unit,plate,observed,baseline\nu1,p1,1,3\nu2,p2,2,2.5\nu3,p3,3,2\n")
+                    for args in (("init", "--l0", "l0"),
+                                 ("claims", "add", "--file", str(project / "l0/papers/fungal_networks/curated_claims.json"))):
+                        proc = subprocess.run([sys.executable, str(ROOT / "lab"), "--project", str(project), *args],
+                                              capture_output=True, text=True, timeout=30)
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    state = EndpointState()
+                    state.review_barrier = threading.Barrier(3, timeout=5)
+                    state.hypothesis.update({
+                        "purpose": "measurement_audit", "data_scope": "synthetic_only", "uses_images": False,
+                        "execution_parameters": {"seed": 1729, "runtime_seconds": 30,
+                                                 "data_file": "pairs.csv", "observed_column": "observed",
+                                                 "baseline_column": "baseline"}})
+                    if case == "veto":
+                        reply = state.response("verification_reviewer")
+                        reply.update(verdict="reject", verification_gaps=[
+                            "Fixture veto: an independently specified negative control is missing."])
+                        state.review_responses["verification_reviewer"] = reply
+                    elif case == "finding":
+                        reply = state.response("algorithm_reviewer")
+                        reply["correctness_risks"] = [
+                            "Fixture finding: the reference arithmetic does not cover a zero-denominator case."]
+                        state.review_responses["algorithm_reviewer"] = reply
+                    else:
+                        state.review_finish_reasons["algorithm_reviewer"] = "length"
+                    env = {"DSH_BIN": str(agent), "FDSH_TEST_PROGRAMS": str(programs),
+                           "FDSH_TEST_KEY": "fixture-secret-do-not-log"}
+                    with endpoint(state) as url, patch.dict(os.environ, env):
+                        cfg = config(project, url, require_graphs=False)
+                        args = (project, cfg, project / "l0/papers/fungal_networks",
+                                "Which material allocation efficiency comparisons survive a numeric reconstruction audit?",
+                                project / "development_brief.md")
+                        if case == "error":
+                            with self.assertRaisesRegex(discovery.ContractError, "implementation review incomplete"):
+                                discovery.run_round(*args, execute=True, timeout=20)
+                            rounds = list((project / ".discovery/rounds").iterdir())
+                            self.assertEqual(len(rounds), 1)
+                            destination = rounds[0]
+                        else:
+                            destination = discovery.run_round(*args, execute=True, timeout=20)
+                    ledger = [json.loads(line) for line in (project / ".lab/ledger.jsonl").read_text().splitlines()]
+                    events = [row["event"] for row in ledger]
+                    self.assertEqual(events.count("proposal_started"), 1)
+                    self.assertEqual(events.count("proposal_finished"), 1)
+                    self.assertEqual(events.count("proposal_adopted"), 0)
+                    self.assertEqual(events.count("attempt_started"), 0)
+                    self.assertFalse((destination / "lab-adopt.json").exists())
+                    self.assertFalse((destination / "lab-run.json").exists())
+                    self.assertEqual(state.review_calls, {role: 1 for role in REVIEW_ROLES})
+                    self.assertEqual(state.max_active_reviews, 3)
+                    self.assertEqual(state.max_active, 3)
+                    for role in REVIEW_ROLES:
+                        self.assertTrue((destination / "calls" / f"{role}.response.json").exists())
+                    if case == "error":
+                        self.assertTrue((destination / "calls/algorithm_reviewer.error.json").exists())
+                        self.assertFalse((destination / "execution.json").exists())
+                        self.assertFalse((destination / "implementation_review.json").exists())
+                    else:
+                        result = discovery.read_json(destination / "execution.json")
+                        self.assertEqual(result["status"], "implementation_needs_revision")
+                        self.assertFalse(result["tested"])
+                        review = discovery.read_json(destination / "implementation_review.json")
+                        self.assertEqual(set(review["reviews"]), set(REVIEW_ROLES))
+                        self.assertEqual(review["verdict"], "reject" if case == "veto" else "revise")
+                    self.assertEqual(state.errors, [])
+
     def test_executable_campaign_records_a_real_negative_run_and_refuses_recycled_trial(self):
         """Real HTTP, executable DSH handoff, lab CLI, and both numeric programs.
 
@@ -603,6 +762,7 @@ class TestDiscoveryContracts(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             agent, programs = computation_agent(root)
             state = EndpointState()
+            state.review_barrier = threading.Barrier(3, timeout=5)
             state.hypothesis.update({
                 "purpose": "measurement_audit", "data_scope": "synthetic_only", "uses_images": False,
                 "statement": "The registered paired material allocation efficiency exceeds its numerical baseline in this synthetic fixture.",
@@ -655,16 +815,19 @@ class TestDiscoveryContracts(unittest.TestCase):
             self.assertEqual(review["reviewed_sources"]["code"], discovery.file_hash(proposal / "derive.py"))
             self.assertEqual(review["reviewed_sources"]["verifier"], discovery.file_hash(proposal / "verify.py"))
             self.assertEqual(review["status"], "model_review_not_trusted_verification")
+            self.assertEqual(set(review["reviews"]), set(REVIEW_ROLES))
+            self.assertEqual(state.max_active_reviews, 3)
             self.assertTrue(any("identical hypothesis" in reason for reason in
                                 discovery.read_json(second / "round.json")["blocking_reasons"]))
             ledger = [json.loads(line) for line in (project / ".lab/ledger.jsonl").read_text().splitlines()]
             self.assertEqual(sum(row["event"] == "attempt_started" for row in ledger), 1)
             self.assertEqual(sum(row["event"] == "proposal_started" for row in ledger), 1)
             roles = [request["role"] for request in state.requests]
-            self.assertEqual(roles.count("implementation_reviewer"), 1)
+            for role in REVIEW_ROLES:
+                self.assertEqual(roles.count(role), 1)
+                self.assertLess(roles.index("adjudicator"), roles.index(role))
+                self.assertLess(roles.index(role), roles.index("postmortem"))
             self.assertEqual(roles.count("postmortem"), 1)
-            self.assertLess(roles.index("adjudicator"), roles.index("implementation_reviewer"))
-            self.assertLess(roles.index("implementation_reviewer"), roles.index("postmortem"))
             next_prompt = [r for r in state.requests if r["role"] == "proposer"][-1]["body"]["messages"][1]["content"][0]["text"]
             self.assertIn('"execution_status":"rejected"', next_prompt)
             self.assertIn('"gap":-0.5', next_prompt)

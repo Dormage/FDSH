@@ -29,11 +29,34 @@ and time budget are frozen before the coding agent works on it.
 
 With `--execute`, DSH writes the implementation and verifier. The companion
 checks protocol identity, exact parameters, decision rule and time budget,
-then another fresh context reviews the source against the registered design.
-An aligned implementation is adopted and executed through `lab`. A failed test
-stays in the record. A crash is an implementation failure, not a scientific
-rejection. The result interpreter sees the recorded verdict, bounded result
-artifacts, execution logs, source snapshots and declared diagnostic images.
+then runs three fresh review contexts concurrently. They examine protocol
+fidelity, algorithm correctness, and verifier/statistical validity. Every review
+must complete and find the implementation aligned; a concrete blocking issue
+from any reviewer stops adoption. The harness does not use a majority vote to
+erase that issue.
+
+An implementation that passes these checks is adopted and executed through
+`lab`. A failed test stays in the record. A crash is an implementation failure,
+not a scientific rejection. The result interpreter sees the recorded verdict,
+bounded result artifacts, execution logs, source snapshots and declared
+diagnostic images.
+
+With `max_parallel = 3`, the schedule uses the available inference slots at the
+two stages whose tasks can run concurrently:
+
+| Stage | Inference schedule | Required result before proceeding |
+| --- | --- | --- |
+| Research planning | Proposer, skeptic and vision/measurement auditor run together, using up to three slots. | Validated plans, criticisms and image findings. |
+| Adjudication | One subsequent call. | An explicit disposition for every hypothesis and one eligible candidate. |
+| DSH authoring | One reserved slot while the coding agent writes the implementation and checker. | Code and an experiment specification bound to the frozen protocol. |
+| Implementation review | Three simultaneous calls focused on protocol fidelity, algorithm correctness and verifier/statistical validity. | All three reviews complete, with no blocking issue or veto. |
+| Numerical experiment | `lab` executes the code and verifier; no planning inference is needed for the calculation. | Recorded artifacts and an actual numerical verdict, or a recorded execution failure. |
+| Interpretation | One subsequent call, including declared diagnostic images when available. | An evidence-grounded assessment and proposed next experiment. |
+
+Lower values of `max_parallel` queue these calls within the configured cap.
+Schema repairs use the same slots. Scheduling several review contexts increases
+the coverage of the review; using the same model for all of them does not supply
+independent scientific confirmation.
 
 Later cycles receive earlier hypotheses, failures, numerical results and proposed
 next tests. They may revise an algorithm or choose a different explanation, but
@@ -97,9 +120,10 @@ base_url = "http://127.0.0.1:8000/v1"
 name = "YOUR_EXISTING_VISION_MODEL_ID"
 api_key_env = ""  # or the NAME of an existing environment variable
 max_parallel = 3
-timeout_s = 180
-max_tokens = 4096
+timeout_s = 900
+max_tokens = 32768
 temperature = 0.2
+schema_retries = 2
 
 [research]
 image_derived_graphs = true
@@ -112,11 +136,28 @@ packet. The test suite checks actual byte delivery to a local fixture server;
 it cannot establish that your particular model interprets those bytes correctly.
 
 The program uses three endpoint-wide file-lock slots across its processes and
-reserves one for DSH authoring/review. Use the same base URL in all study
+reserves one while DSH authors code. The three subsequent implementation reviews
+share that same slot pool. Use the same base URL in all study
 configurations. Configure the DSH profile to make one inference at a time;
 unrelated model clients and independently launched DSH processes do not use this
 slot pool. Configure the existing DSH `headless` profile for the same model.
 The bootstrap does not overwrite your DSH configuration or model credentials.
+
+The completion budget also has to accommodate any reasoning tokens counted by
+the server. The defaults allow a longer response and a longer HTTP read than the
+original 4,096-token/180-second configuration. They are starting budgets, not a
+guarantee that every model response will finish. Keep `max_tokens` within
+128–32,768 and `timeout_s` within 1–3,600 seconds. A response ending with
+`finish_reason=length` is incomplete even if its visible text happens to contain
+valid JSON; it is never accepted as a scientific plan. The separate `--timeout`
+option below limits DSH subprocess work, not these HTTP reads.
+
+`schema_retries` accepts 0–2 and defaults to 2. A completed response that violates
+the JSON contract can receive that many bounded repair calls with the exact
+validation issues. Previously valid scientific fields remain fixed during
+repair. An incomplete response, a refusal or a transport failure does not enter
+automatic schema repair. All attempts stay in the transcript, and repairs use
+the same three inference slots as initial calls.
 
 For numerical experiments, use an existing scientific environment in
 `problem.toml`:
@@ -133,6 +174,13 @@ packages. The experiment spine itself remains standard-library Python. Scripts
 must be self-contained: importing mutable project helper files is not covered by
 the source snapshot. Use a frozen environment or container if reproducible native
 libraries, GPU kernels or compiled dependencies are part of the experiment.
+
+Use the interpreter that actually contains those distributions. For example,
+`python3 -c 'import sys; print(sys.executable)'` identifies the active Python;
+`/usr/bin/python3` may identify another environment. If NetworkX is absent, omit
+it from `packages` and describe that limit in the brief, or install it in the
+chosen environment before declaring it. A model's suggestion that it could
+install a dependency does not make that dependency available to an experiment.
 
 ## Supply image evidence that corresponds to the graphs
 
@@ -172,6 +220,15 @@ Use real plate IDs when known. Never invent them to satisfy a test. Every sample
 must explicitly be `development` or `holdout`; holdout images are never selected.
 The manifest validator refuses the same unit or known plate appearing on both
 sides. This is a contract check, not an operating-system access-control boundary.
+
+Use these image field names exactly. `mask_file` and `skeleton_file` are not
+aliases for `mask_image` and `graph_overlay`. A skeleton export may differ from
+the final graph after pruning or accepted repairs, so renaming a skeleton field
+cannot establish graph correspondence. Render the graph that will actually be
+tested onto the registered raw image and record its provenance. A packet made
+by an older harness may contain raw images while silently omitting unrecognized
+image fields; inspect the packet's `samples[].sources`, `views[].kind` and
+`graph_binding` before reusing it.
 
 The overlay renderer should emit a provenance receipt **at rendering time**:
 
@@ -227,6 +284,25 @@ After adding all inputs and choosing your profile:
 ./lab --project /absolute/path/fungal-study check
 ```
 
+`--project` selects the study receiving the lock and ledger. A relative `--l0`
+path is resolved inside that study, so `--project /absolute/path/fungal-study
+init --l0 l0` is equivalent to the first command above. Running `lab init` from
+the harness checkout without `--project` initializes that checkout instead.
+When `problem.toml` already exists, initialization preserves it; edit the
+question and execution environment there rather than expecting `init --question`
+to replace them. Copying the corpus during bootstrap does not import the claim
+table: the `claims add` step is also required for an executable corpus-backed
+proposal.
+
+The lock hashes the files; it does not make them physically read-only.
+Hard-linked study files share storage with their other names, so a write through
+either path changes the same input. Keep the original archives, and use separate
+copies, filesystem reflinks or suitably restricted mounts when protecting the
+originals. Changing permissions on a hard link also changes the permissions of
+the shared inode. Do not let an agent edit input files to repair a failing test;
+write named derivatives outside frozen L0 and register a deliberate new input
+version when needed.
+
 The included profile uses `holdout = 0.0` for retrospective exploration of the
 already studied cohort. Future confirmation needs genuinely new or previously
 inaccessible observations, an appropriate replication unit and a reviewed
@@ -245,6 +321,21 @@ are explicitly curator summaries, not quotations from the original authors.
 
 ## Run one cycle, then a campaign
 
+Run the offline setup check before a first inference:
+
+```bash
+python3 discovery.py check --project /absolute/path/fungal-study \
+  --packet /absolute/path/fungal-study/qc-packet-001/packet.json --execute
+```
+
+With `--execute`, the check requires an initialized, unchanged L0, an available
+DSH executable, the declared runtime and imported corpus claims. It makes no
+model request and does not install packages or modify the study. Without
+`--execute`, absent execution setup is reported for planning. Image-layer and
+graph-provenance gaps remain explicit warnings at this stage because a
+synthetic algorithm test or a measurement audit may still be appropriate. The
+candidate-specific scientific gates decide what a later experiment can claim.
+
 Inspect a first planning cycle before spending a larger compute budget:
 
 ```bash
@@ -262,12 +353,14 @@ python3 discovery.py campaign --project /absolute/path/fungal-study \
   --cycles 6 --max-stalled 2 --dsh-profile headless --timeout 900 --execute
 ```
 
-The cycle budget bounds candidate attempts; each cycle uses three initial model
-calls, an adjudication call when candidates exist, and up to two more calls for
-source review and result interpretation when execution proceeds. DSH performs
-its own tool/model turns inside a bounded subprocess timeout. Token usage and
-responses returned by the local endpoint are retained. There is no claim that a
-six-cycle campaign equals six statistically independent tests.
+The cycle budget bounds candidate attempts. A full executable cycle uses eight
+direct model calls before repairs: three for initial planning, one for
+adjudication, three for implementation review and one for result interpretation.
+Early stops can use fewer calls. DSH performs its own additional tool/model turns
+inside a bounded subprocess timeout. Token usage and responses returned by the
+local endpoint are retained. Schema repair adds up to `schema_retries` calls per
+structured role, so eight is not a total token or request budget. There is no
+claim that a six-cycle campaign equals six statistically independent tests.
 
 The campaign stops when it reaches its budget, repeatedly fails to produce an
 evaluable experiment, explicitly needs new observations, or encounters an
@@ -283,7 +376,7 @@ Each `.discovery/rounds/<id>/` contains:
 - source-image packets and auditable model findings;
 - proposed hypotheses, candidate reviews and the frozen selected specification;
 - source-ID mappings and the exact coding prompt;
-- implementation review, lab handoff logs and the actual attempt verdict;
+- the three implementation reviews, lab handoff logs and the actual attempt verdict;
 - result interpretation and any snapshotted diagnostic images.
 
 API keys are read from the named environment variable and are not stored in
@@ -296,6 +389,11 @@ The numerical evidence remains in `.lab/ledger.jsonl` and `.lab/runs/`. Use
 `lab report`, `lab audit` and `lab reproduce` to inspect it. Earlier histories are
 included whether they succeeded or failed; deleting unsuccessful runs would
 destroy the interpretation of the campaign.
+
+For model-output failures or a study prepared with the initial runner, see
+[recovering a failed discovery run](RECOVERY.md). Preserve failed rounds: a
+truncated response, invalid schema or transport timeout is an infrastructure
+failure, not a negative scientific result.
 
 To inspect computed figures, a JSON primary result may contain:
 
