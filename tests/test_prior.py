@@ -220,13 +220,13 @@ class TestAcceptExtracted(unittest.TestCase):
                                       PAPER, "papers/paper.txt", "sha", set(), {}, {})
         self.assertEqual(why, "quote_too_short")
 
-    def test_a_statement_that_only_restates_its_quote_is_dropped(self):
-        # Every content word is already in the quote, so the row adds nothing.
+    def test_a_faithful_extracted_summary_is_accepted(self):
+        # Extraction should preserve the source claim, not invent a new claim.
         _, why = lab.accept_extracted(
             self.item(statement="Authors with higher degree centrality receive more "
                                 "citations per paper."),
             PAPER, "papers/paper.txt", "sha", set(), {}, {})
-        self.assertEqual(why, "statement_restates_quote")
+        self.assertEqual(why, "ok")
 
     def test_the_same_predicate_and_object_is_not_stored_twice(self):
         taken = {lab.claim_key("degree centrality and citation count co-vary",

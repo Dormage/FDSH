@@ -1,0 +1,68 @@
+{
+  "format": "fdsh-fungal-graph-v1",
+  "units": {
+    "length": "um",
+    "resistance": "index",
+    "coordinates": "px",
+    "volume": "um^3"
+  },
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "biological"
+    },
+    {
+      "id": "b",
+      "kind": "biological"
+    },
+    {
+      "id": "c",
+      "kind": "biological"
+    },
+    {
+      "id": "x",
+      "kind": "geometry"
+    }
+  ],
+  "edges": [
+    {
+      "id": "bc",
+      "source": "b",
+      "target": "c",
+      "kind": "biological",
+      "length": 9,
+      "resistance": 9,
+      "volume": 9
+    },
+    {
+      "id": "ca",
+      "source": "c",
+      "target": "a",
+      "kind": "biological",
+      "length": 8,
+      "resistance": 8,
+      "volume": 8
+    },
+    {
+      "id": "ax",
+      "source": "a",
+      "target": "x",
+      "kind": "biological",
+      "length": 5,
+      "resistance": 5,
+      "volume": 5
+    },
+    {
+      "id": "xb",
+      "source": "x",
+      "target": "b",
+      "kind": "biological",
+      "length": 5,
+      "resistance": 5,
+      "volume": 5
+    }
+  ],
+  "root_contacts": [
+    "a"
+  ]
+}

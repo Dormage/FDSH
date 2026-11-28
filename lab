@@ -50,6 +50,7 @@ import hashlib
 import json
 import math
 import os
+import operator
 import platform
 import re
 import shutil
@@ -182,6 +183,9 @@ MIN_SPLIT_ROWS = 5
 # is, and the harness gives the whole file to the second kind and stops calling
 # its result confirmation.
 HOLDOUT_SCOPES = ("rows", "whole")
+PURPOSES = ("discovery", "algorithm", "replication", "negative_control",
+            "measurement_validation", "measurement_audit")
+DECISION_OPERATORS = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le}
 
 PROBLEM_TEMPLATE = """# How this problem is adjudicated. Fill this in before the first proposal.
 
@@ -222,6 +226,17 @@ holdout = 0.25
 mode = "content"
 salt = ""
 key = ""
+
+[verification]
+# Set only after an independent review of verify.py, before proposing or running.
+# This is a trust assertion, not proof that the checker is scientifically correct.
+# Without a matching pin all runs remain exploratory.
+trusted_verifier_sha256 = ""
+
+[execution]
+# Optional existing scientific environment. The harness never installs packages.
+# python = "/absolute/path/to/research-venv/bin/python"
+packages = []  # distribution names, e.g. ["numpy", "scipy", "networkx", "Pillow"]
 """
 
 
@@ -360,14 +375,72 @@ def load_spec(path_arg: str) -> dict:
     spec_file = spec_dir / "experiment.toml"
     if not spec_file.is_file():
         die(f"no experiment.toml in {spec_dir}")
-    with open(spec_file, "rb") as fh:
-        spec = tomllib.load(fh)
+    try:
+        with open(spec_file, "rb") as fh:
+            spec = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        die(f"{spec_file}: invalid experiment: {exc}")
     spec["_dir"] = spec_dir
     spec["_path"] = spec_dir.relative_to(ROOT).as_posix()
     for key in ("id", "title", "plan", "code", "verifier"):
         if key not in spec:
             die(f"{spec_file}: missing required key '{key}'")
+    for key in ("code", "verifier", "produces"):
+        if not spec.get(key) and key == "produces":
+            continue
+        value = spec.get(key)
+        path = Path(str(value))
+        if not isinstance(value, str) or not value or path.is_absolute() or ".." in path.parts:
+            die(f"{spec_file}: {key} must be a relative path without '..'")
+        if key != "produces" and not (spec_dir / path).resolve().is_relative_to(spec_dir.resolve()):
+            die(f"{spec_file}: {key} leaves the experiment directory")
+    timeout = spec.get("timeout_s", 3600)
+    if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
+            or not math.isfinite(timeout) or timeout <= 0):
+        die(f"{spec_file}: timeout_s must be a finite positive number")
+    probability = spec.get("p_confirm")
+    if probability is not None and (not finite_number(probability) or not 0 < probability < 1):
+        die(f"{spec_file}: p_confirm must be a finite number strictly between zero and one")
+    errors = decision_contract_errors(spec)
+    if errors:
+        die(f"{spec_file}: {'; '.join(errors)}")
     return spec
+
+
+def finite_number(value) -> bool:
+    return type(value) in (int, float) and (type(value) is int or math.isfinite(value))
+
+
+def decision_contract_errors(spec: dict) -> list:
+    """A scalar criterion is declared in the protocol before code is executed."""
+    if "decision" not in spec:
+        return []
+    rule = spec["decision"]
+    if not isinstance(rule, dict):
+        return ["[decision] must be a table"]
+    errors = []
+    if not isinstance(rule.get("metric"), str) or not rule["metric"].strip():
+        errors.append("[decision].metric must name a metrics key")
+    if not isinstance(rule.get("operator"), str) or rule["operator"] not in DECISION_OPERATORS:
+        errors.append("[decision].operator must be gt, ge, lt or le")
+    if not finite_number(rule.get("threshold")):
+        errors.append("[decision].threshold must be a finite number, not a boolean")
+    return errors
+
+
+def registered_decision(spec: dict, verdict: dict) -> tuple:
+    errors = decision_contract_errors(spec)
+    if errors or "decision" not in spec:
+        return errors, None
+    rule = spec["decision"]
+    value = (verdict.get("metrics") or {}).get(rule["metric"])
+    if not finite_number(value):
+        return [f"registered decisive metric {rule['metric']} is absent or not a finite number"], None
+    passed = DECISION_OPERATORS[rule["operator"]](value, rule["threshold"])
+    record = {**rule, "observed": value, "computed_passed": passed}
+    if verdict.get("passed") is not passed:
+        errors.append("verifier passed contradicts the registered numeric decision")
+    return errors, record
 
 
 def require_lock() -> dict:
@@ -462,8 +535,21 @@ def problem_profile() -> dict:
     split_mode = str(split_doc.get("mode") or DEFAULT_SPLIT["mode"]).strip()
     salt = str(split_doc.get("salt") or DEFAULT_SPLIT["salt"])
     split_key = str(split_doc.get("key") or "").strip()
+    verification = doc.get("verification") or {}
+    trusted_verifier = str(verification.get("trusted_verifier_sha256") or "").strip().lower()
+    execution = doc.get("execution") or {}
+    execution_python = execution.get("python", sys.executable)
+    execution_packages = execution.get("packages", [])
 
     problems = []
+    if not isinstance(execution_python, str) or not execution_python.strip():
+        problems.append("[execution].python must name an existing Python executable")
+    if (not isinstance(execution_packages, list) or any(
+            not isinstance(package, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", package)
+            for package in execution_packages)):
+        problems.append("[execution].packages must be a list of installed distribution names")
+    if trusted_verifier and not re.fullmatch(r"[0-9a-f]{64}", trusted_verifier):
+        problems.append("[verification].trusted_verifier_sha256 must be a 64-character SHA-256")
     if not checks:
         problems.append("[profile].check_kinds is empty: declare how claims are adjudicated")
     if not comps:
@@ -527,6 +613,8 @@ def problem_profile() -> dict:
         "exposure": exposure,
         "novelty": novelty_mode,
         "review": review_mode,
+        "trusted_verifier_sha256": trusted_verifier,
+        "execution": {"python": execution_python, "packages": execution_packages},
         "split": {"holdout": float(holdout), "mode": split_mode, "salt": salt,
                   "key": split_key},
     }
@@ -559,8 +647,37 @@ def corpus_papers(lock: dict, profile: dict) -> list:
     """
     if not str((profile or {}).get("corpus") or "").strip():
         return []
+    metadata = corpus_metadata(profile)
     return [rel for rel in sorted(lock["files"])
-            if is_corpus(rel, profile) and rel.lower().endswith(CORPUS_SUFFIXES)]
+            if is_corpus(rel, profile) and rel.lower().endswith(CORPUS_SUFFIXES)
+            and (not metadata or rel in metadata)]
+
+
+def corpus_metadata(profile: dict) -> dict:
+    """Support legacy slug maps and the curated corpus's explicit card index."""
+    prefix = str(profile.get("corpus") or "")
+    path = l0_dir() / prefix / "sources.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+    out = {}
+    if isinstance(data, list):
+        for rec in data:
+            if not isinstance(rec, dict) or not rec.get("card"):
+                continue
+            card = Path(str(rec["card"]))
+            if card.is_absolute() or ".." in card.parts:
+                continue
+            out[f"{prefix}/{card.as_posix()}"] = {
+                **rec, "quote_kind": rec.get("quote_kind", "curator_summary")}
+    elif isinstance(data, dict):
+        for slug, rec in data.items():
+            if isinstance(rec, dict):
+                out[f"{prefix}/{rec.get('card', str(slug) + '.txt')}"] = rec
+    return out
 
 
 # ------------------------------------------------- the declared split and views
@@ -571,6 +688,9 @@ TEXTUAL = {".csv", ".tsv", ".txt", ".md", ".json", ".sql", ".jsonl"}
 def _kind(path: Path) -> str:
     """The only thing the split knows about a file: is it rows, lines, or opaque."""
     suffix = path.suffix.lower()
+    if suffix == ".json":
+        # Pretty-printed graph/array JSON is one object, not independent lines.
+        return "opaque"
     if suffix in (".csv", ".tsv"):
         return "rows"
     if suffix in TEXTUAL:
@@ -583,7 +703,7 @@ def _bucket(rel: str, token: str, salt: str) -> int:
     return int(digest[:8], 16) % 1000
 
 
-def key_position(header: str, split: dict) -> int:
+def key_position(header: str, split: dict, delimiter: str = ",") -> int:
     """Where the declared key column sits, -1 if it is missing, None if unused.
 
     Hashing the whole row means adding a column re-splits every row, which is
@@ -595,15 +715,15 @@ def key_position(header: str, split: dict) -> int:
     if not key:
         return None
     try:
-        names = [n.strip() for n in next(csv.reader([header]))]
+        names = [n.strip() for n in next(csv.reader([header], delimiter=delimiter))]
     except (csv.Error, StopIteration):
         names = [n.strip() for n in header.split(",")]
     return names.index(key) if key in names else -1
 
 
-def key_token(line: str, pos: int) -> str:
+def key_token(line: str, pos: int, delimiter: str = ",") -> str:
     try:
-        fields = next(csv.reader([line]))
+        fields = next(csv.reader([line], delimiter=delimiter))
     except (csv.Error, StopIteration):
         return line
     return fields[pos] if 0 <= pos < len(fields) else line
@@ -625,7 +745,7 @@ def hit_holdout(rel: str, split: dict, index: int, line: str,
         # file name in as well would put the same paper on different sides of
         # papers.csv and paper_authors.csv, so "the held-out papers" would be a
         # different set in every file that mentions them.
-        token = key_token(line, key_pos)
+        token = key_token(line, key_pos, "\t" if rel.lower().endswith(".tsv") else ",")
         scope = ""
     elif split.get("mode") == "index":
         token = str(index)
@@ -652,11 +772,14 @@ def part_counts(path: Path, rel: str, split: dict) -> dict:
     try:
         with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
             key_pos = None
+            fields = None
             if kind == "rows":
                 header = fh.readline()
                 if not header:
                     return res
-                key_pos = key_position(header.rstrip("\r\n"), split)
+                fields = len(parse_table_record(header, path))
+                key_pos = key_position(header.rstrip("\r\n"), split,
+                                       "\t" if path.suffix.lower() == ".tsv" else ",")
                 if key_pos == -1:
                     # A table that does not carry the identity column (project
                     # links, researcher attributes) is still a table to split. It
@@ -666,6 +789,8 @@ def part_counts(path: Path, rel: str, split: dict) -> dict:
                     key_pos = None
             for line in fh:
                 body = line.rstrip("\r\n")
+                if fields is not None and len(parse_table_record(body, path)) != fields:
+                    die(f"{rel}: inconsistent table columns; normalize input before splitting")
                 if not hit_holdout(rel, split, total, body, key_pos):
                     visible += 1
                 total += 1
@@ -683,6 +808,16 @@ def part_counts(path: Path, rel: str, split: dict) -> dict:
     res.update({"visible": visible, "holdout": held,
                 "split": res["split"] if res["split"].startswith("content") else "ok"})
     return res
+
+
+def parse_table_record(line: str, path: Path) -> list:
+    """Fail closed on multiline CSV: the line partitioner cannot safely split it."""
+    try:
+        return next(csv.reader([line], delimiter="\t" if path.suffix.lower() == ".tsv" else ",",
+                               strict=True))
+    except (csv.Error, StopIteration) as exc:
+        die(f"{path.name}: unsupported malformed or multiline CSV/TSV record; "
+            f"normalize to one record per line before splitting ({exc})")
 
 
 def head_of(path: Path, kind: str) -> str:
@@ -710,7 +845,8 @@ def iter_partition(path: Path, rel: str, split: dict, which: str, usable: bool):
                 header = fh.readline()
                 if not header:
                     return
-                key_pos = key_position(header.rstrip("\r\n"), split)
+                key_pos = key_position(header.rstrip("\r\n"), split,
+                                       "\t" if path.suffix.lower() == ".tsv" else ",")
                 if key_pos == -1:
                     key_pos = None  # no identity column: split by content
             for line in fh:
@@ -793,7 +929,7 @@ def materialize_split(lock: dict, split: dict, visible_dir: Path,
             files[rel] = {"kind": "opaque", "total": 0, "visible": 0,
                           "holdout": 0, "split": "opaque"}
             continue
-        usable = counts["split"] == "ok"
+        usable = counts["split"] in ("ok", "content (no key column)")
         entry = {"total": counts["total"], "visible": counts["visible"],
                  "holdout": counts["holdout"], "split": counts["split"],
                  "kind": counts["kind"]}
@@ -811,7 +947,12 @@ def materialize_split(lock: dict, split: dict, visible_dir: Path,
             # derive.py rewrites L0 through the back door.
             target = visible_dir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
+            if limit is not None:
+                entry["written"] = write_partition(path, rel, split, False, target,
+                                                   "visible", limit)
+            else:
+                shutil.copy2(path, target)
+                entry["written"] = counts["visible"]
         files[rel] = entry
     return {"files": files, "active": active, "corpus": corpus,
             "holdout": float(split.get("holdout") or 0.0),
@@ -853,7 +994,7 @@ def disclose(lock: dict, exposure: str, sample_rows: int, split: dict = None,
         out = ["No data folder is provided for this problem. What follows is the shape",
                "of the input: file names, sizes and row counts. No values.", ""]
     facts = {}
-    for path in paths[:24]:
+    for path in paths:
         rel = path.relative_to(l0).as_posix()
         size = path.stat().st_size
         if is_corpus(rel, profile):
@@ -893,7 +1034,7 @@ def disclose(lock: dict, exposure: str, sample_rows: int, split: dict = None,
             out.append(f"  {counts['total']} rows, too few to split "
                        f"(need {MIN_SPLIT_ROWS} each side), so the whole file is visible "
                        f"and no held-out check is possible here")
-        elif counts["split"] == "ok":
+        elif counts["split"] in ("ok", "content (no key column)"):
             shown_here = {"blind": 0, "sampled": sample_rows,
                           "full": counts["visible"]}[exposure]
             shown_here = min(shown_here, counts["visible"])
@@ -913,7 +1054,8 @@ def disclose(lock: dict, exposure: str, sample_rows: int, split: dict = None,
         want = {"blind": 0, "sampled": sample_rows, "full": 2000}[exposure]
         shown = []
         if want and counts["visible"]:
-            for body in iter_partition(path, rel, split, "visible", counts["split"] == "ok"):
+            for body in iter_partition(path, rel, split, "visible",
+                                       counts["split"] in ("ok", "content (no key column)")):
                 if len(shown) >= want:
                     break
                 shown.append(body)
@@ -927,8 +1069,6 @@ def disclose(lock: dict, exposure: str, sample_rows: int, split: dict = None,
                 out.append(f"... {counts['visible'] - len(shown)} more visible rows not shown")
             out.append("```")
         facts[rel] = fact
-    if len(paths) > 24:
-        out.append(f"- ... and {len(paths) - 24} more files")
     return "\n".join(out), facts
 
 
@@ -1132,7 +1272,8 @@ def quote_bundle(ids) -> list:
                     "offset": state.get("offset", item.get("offset")),
                     "state": state["state"],
                     "detail": state["detail"],
-                    "quote": item.get("quote", "")})
+                    "quote": item.get("quote", ""),
+                    "quote_kind": (item.get("source") or {}).get("quote_kind", "source_excerpt")})
     return out
 
 
@@ -1163,14 +1304,7 @@ def corpus_brief(profile: dict, lock: dict) -> str:
     rels = corpus_papers(lock, profile)
     if not rels:
         return ""
-    src_path = l0_dir() / str(profile.get("corpus")) / "sources.json"
-    titles = {}
-    if src_path.is_file():
-        try:
-            for slug, rec in json.loads(src_path.read_text()).items():
-                titles[f"{profile['corpus']}/{slug}.txt"] = rec
-        except (json.JSONDecodeError, OSError):
-            pass
+    titles = corpus_metadata(profile)
     out = [f"{len(rels)} papers under L0/{profile['corpus']}, locked with the data and "
            f"quoted in the table below:"]
     for rel in rels:
@@ -1274,9 +1408,15 @@ def known_brief(limit: int = TABLE_SHOWN, query: str = "") -> str:
         state = quote_state(item)["state"]
         flag = "" if state in ("ok", "moved") else f"   [quote {state} - do not cite]"
         out.append(f"- {item['id']}  {src.get('title', '')} ({src.get('year', '')}){flag}")
+        if src.get("id"):
+            out.append(f"  corpus id: {src['id']} | evidence status: {src.get('claim_status', 'unspecified')}")
         out.append(f"  asserts: {item['statement']}")
         if item.get("quote"):
-            out.append(f"  quote: \"{item['quote']}\"")
+            label = ("curator summary (not a publisher quotation)" if
+                     src.get("quote_kind") == "curator_summary" else "source excerpt")
+            out.append(f"  {label}: \"{item['quote']}\"")
+        if src.get("evidence_type") or src.get("access_level"):
+            out.append(f"  evidence: {src.get('evidence_type', '')}; access: {src.get('access_level', '')}")
         out.append(f"  predicate: {item['predicate']} | object: {item['object']}"
                    f"{' | regime: ' + item['regime'] if item.get('regime') else ''}")
     if rest:
@@ -1429,7 +1569,7 @@ def derivable_brief(preview: int = 8, claim_chars: int = 400) -> str:
 def build_prompt(problem: str, lock: dict, profile: dict, exposure: str,
                  sample_rows: int, disclosure: str, has_web, view: Path = None,
                  table_rows: int = TABLE_SHOWN) -> str:
-    view = {
+    view_description = {
         "blind": ("You are shown the shape of the input: names, headers, row and size counts. "
                   "No values and no readable copy. You cannot compute the answer by inspection, "
                   "so state the claim and let the verifier test it."),
@@ -1446,7 +1586,8 @@ def build_prompt(problem: str, lock: dict, profile: dict, exposure: str,
     boundary = ("The prompt and the folder named under Input are the whole of what you have "
                 "been given. Do not go looking for the project directory, the original input "
                 "folder or the corpus on this machine: reading them would make your claim a "
-                "report on data you were not given, and the record would say so."
+                "report on data you were not given. This same-user process is not an OS sandbox; "
+                "the harness cannot detect all unauthorized reads."
                 if view is not None else
                 "There is no data folder on this machine for you to read. Do not go looking for "
                 "the project directory or the original input folder; what you were given is the "
@@ -1454,7 +1595,8 @@ def build_prompt(problem: str, lock: dict, profile: dict, exposure: str,
     search = ("You have web search in this profile. Use it if the problem needs literature, "
               "and list the queries you actually ran." if has_web else
               "You have no web search in this profile. Do not assert novelty and do not list "
-              "queries you did not run; the harness records what you actually did.")
+              "web queries you did not run. Cite nearest corpus rows; the harness executes a "
+              "local lexical check and records corpus_checked, limited to this frozen corpus.")
     items = agenda()
     agenda_line = (
         f'answers = "{items[0]["id"]}"   # one of: '
@@ -1489,12 +1631,12 @@ Set `[claim].scope` to say which kind of claim you are making:
 - `"rows"`: the claim is about individual rows or groups of them, so it can be
   recomputed on the held-out rows. Your `derive.py` then sees the visible rows
   only, and the verifier recomputes the claim on the held-out rows. If it
-  survives them, the attempt counts as confirmation even though you saw data.
+  survives them, it is eligible only when an independently reviewed verifier was
+  pinned before the proposal and this holdout has never been used before.
 - `"whole"`: the claim is about the file as one object, so holding out rows
   would change the object and answer a different question. `derive.py` then
-  gets the whole file, nothing is held out, and the attempt counts only if you
-  were blind. That is not a loophole: a claim about a dataset you have read in
-  full is a description of it, and the harness files it as one.
+  gets the whole file, nothing is held out, and the attempt is exploratory.
+  Blind proposal wording alone does not establish independent confirmation.
 
 Choose `"rows"` whenever the claim really does decompose. Choose `"whole"` when
 it does not, and expect to be filed as exploratory if you were shown values. If
@@ -1503,6 +1645,11 @@ for it, whatever you declare."""
     else:
         holdout_rule = """This problem declares no split, so there is no held-out test. Every claim here
 is a reading of whatever you are shown, and the harness records it as such."""
+    execution = profile.get("execution") or {}
+    packages = execution.get("packages") or []
+    runtime_rule = ("Use Python standard library and these preinstalled distributions: "
+                    + ", ".join(packages) + ". Do not install packages or use the network."
+                    if packages else "Python standard library only. No third-party packages or network.")
     return f"""You are the experiment proposer for a research harness. A machine consumes your
 output, not a person, so follow the contract exactly.
 
@@ -1512,11 +1659,15 @@ output, not a person, so follow the contract exactly.
 
 # What you are shown
 
-{view}
+{view_description}
 
 {boundary}
 
 {holdout_rule}
+
+Results from this adaptive workflow remain exploratory unless the project
+independently pins a reviewed verifier and the run meets the first-use holdout
+policy. A verifier you write yourself cannot establish independent confirmation.
 
 # Input
 
@@ -1582,27 +1733,15 @@ source is a url and a sentence, never a title alone.
 
 {agenda_brief()}
 
-# Laws and mechanisms you can test against
+# Mechanisms and useful experiments
 
-A claim need not be a gap between two groups. It can be a statement that a
-quantity in this record follows a regularity established somewhere else, or fails
-to. The regularities worth trying are the ones that predict something before the
-data is seen:
-
-- a distribution: Benford's law on leading digits, Zipf on rank and size, Lotka
-  on productivity, a power law on degree or team size
-- a process: preferential attachment, cumulative advantage, homophily (like
-  collaborates with like), triadic closure (collaborators of collaborators meet)
-- a structural bound: small-world distance, assortativity by field or sex, the
-  share of the graph inside one component
-
-A conformance claim names the law, the statistic, what a violation would look
-like, and where you expect the largest deviation. Parameters are fitted on the
-visible records only. A claim about the graph as one object declares
-`scope = "whole"` and is confirmatory only if you were blind.
-
-If the literature has already tested this law on a record like this one, do not
-restate it: test where it fails, and what predicts the failure.
+Prefer discriminating tests between plausible biological explanations, explicit
+negative controls, measurement validation, or a justified replication in a new
+regime. Use the supplied corpus to choose mechanisms. Do not search arbitrary
+numeric columns for named distributions merely because a test is easy to run.
+For observational images, distinguish structural proxies from measured flows or
+causal growth mechanisms. State the unit of replication and extraction uncertainty.
+A negative or inconclusive result is useful; a small p-value is not a discovery.
 
 # The contract
 
@@ -1614,8 +1753,9 @@ A claim is only admissible if it is comparative and falsifiable. It must name:
 - `against`: one of {', '.join(profile['comparisons'])} (what the claim is compared to),
 - `p_confirm`: your probability the claim holds, strictly between 0 and 1,
 - `expectation`: what a competent reader would predict before seeing the data,
-  and why your claim says something else. A claim that agrees with the obvious
-  prediction is a description, and this project refuses those.
+  and why the test is informative. A discovery should distinguish plausible
+  explanations; a justified replication or diagnostic control can be useful
+  even when its expected outcome is already known.
 
 and it must not be answerable from what you were shown. A claim you are certain
 of carries no information; confidence is scored against outcome over time.
@@ -1623,6 +1763,13 @@ of carries no information; confidence is scored against outcome over time.
 {prior_rule}
 
 Write exactly three files into the current directory. Nothing else.
+
+For a scalar outcome, predeclare a top-level `[decision]` table with `metric`
+(the exact JSON metrics key), `operator` (`gt`, `ge`, `lt` or `le`) and a finite
+numeric `threshold` justified by the hypothesis. The harness recomputes this
+comparison and rejects a contradictory `passed` flag. This checks arithmetic
+consistency, not whether your code measured the quantity correctly. For a purely
+formal nonnumeric checker the table may be omitted.
 
 1. `experiment.toml`:
 
@@ -1645,7 +1792,9 @@ falsifier = "The observation that would refute it, concretely."
 check = "{profile['check_kinds'][0]}"
 against = "{profile['comparisons'][0]}"
 scope = "whole"
-expectation = "what a specialist would predict, and why this claim disagrees"
+purpose = "discovery"  # or algorithm | replication | negative_control | measurement_validation | measurement_audit
+purpose_reason = ""   # explain the value of non-discovery work in at least 60 characters
+expectation = "what a specialist would predict and why this experiment is informative"
 {agenda_line}
 # Optional: the imported regularity, when the claim is a conformance test.
 # law = "benford"
@@ -1671,8 +1820,10 @@ sources = []           # tables of title, url, quote, relation
      the `IN` environment variable, under the names listed above. They are read-only
      too, and they were computed from the visible side.
    - Write the declared `produces` file into `OUT`.
-   - Python standard library only. No pandas, no numpy, no network. A missing
-     package makes the run a recorded crash.
+   - {runtime_rule}
+     Execution interpreter: {execution.get('python', sys.executable)}.
+     The harness checks declared installed package versions before running.
+     A missing package is a setup error, not a scientific result.
    - Compute the comparison inside this script (the null, target, reference,
      bound or derivation), and write both the observed value and the comparison
      value into the artifact. Print a short summary to stdout.
@@ -1694,7 +1845,9 @@ sources = []           # tables of title, url, quote, relation
      rows across the files in `[claim].evidence`. A verdict that says `"full"`,
      or that reports a count that does not match, is recorded as exploratory.
    - `passed` is your verdict. `falsifier_triggered` says whether the observation
-     matched the declared falsifier. `metrics.gap` is observed minus comparison
+     matched the declared falsifier. Set both false for an inconclusive test:
+     insufficient evidence does not establish the claim or its falsifier.
+     `metrics.gap` is observed minus comparison
      (null if the check kind has no scalar gap). `metrics.decisive` names the
      quantity that decided.
    - Recompute what you need from `l0`. Trust nothing you did not measure.
@@ -1732,6 +1885,12 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
     claim = spec.get("claim") or {}
     prior = spec.get("prior") or {}
     novelty = spec.get("novelty") or {}
+    purpose = str(claim.get("purpose") or "discovery") if isinstance(claim, dict) else "discovery"
+    validation_purpose = purpose in ("replication", "negative_control", "measurement_validation", "measurement_audit")
+    if purpose not in PURPOSES:
+        problems.append(f"gate/form: purpose must be one of {', '.join(PURPOSES)}")
+    if validation_purpose and len(str(claim.get("purpose_reason") or "").strip()) < 60:
+        problems.append("gate/form: a replication/control needs purpose_reason explaining its scientific value (60 characters)")
 
     # ---- G1: form
     if not isinstance(claim, dict) or not claim:
@@ -1754,9 +1913,8 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
         expectation = str(claim.get("expectation", "")).strip()
         if len(expectation) < 60:
             problems.append("gate/form: [claim].expectation must say, in at least 60 "
-                            "characters, what a specialist would predict and why this "
-                            "claim disagrees with it. A claim that agrees with the "
-                            "obvious prediction is a description")
+                            "characters, what a specialist would predict and why "
+                            "the experiment is informative for its stated purpose")
     check = str(claim.get("check", "")).strip()
     if check not in profile["check_kinds"]:
         problems.append(f"gate/form: [claim].check '{check}' is not admitted by this problem "
@@ -1799,7 +1957,7 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
         # promise a held-out test and quietly deliver a reading of the whole file.
         problems.append(f"gate/form: {', '.join(binary)} is a binary input, so its rows "
                         f'cannot be held out: declare scope = "whole". A claim about it '
-                        f"is then confirmatory only if you were blind to it")
+                        f"is then exploratory, whether or not its contents were shown")
         scope = "whole"
     if scope != "rows":
         holdout_state = "not_applicable"
@@ -1854,7 +2012,7 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
         for n in cited:
             quote_words |= _words((by_id.get(n) or {}).get("quote"))
         prior_facts["echo"] = _coverage(claim_words, quote_words) if quote_words else None
-        if len(claim_words) >= 5 and quote_words and prior_facts["echo"] >= RESTATEMENT_COVERAGE:
+        if not validation_purpose and len(claim_words) >= 5 and quote_words and prior_facts["echo"] >= RESTATEMENT_COVERAGE:
             issues.append(("restatement",
                            f"gate/known: restatement. {int(prior_facts['echo'] * 100)}% of this "
                            f"claim's content words already appear in the quote it cites, so the "
@@ -1877,7 +2035,7 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
                 if rid in cited:
                     prior_facts["rank"] = i
                     break
-            if scored[0][0] >= RESTATEMENT_COVERAGE:
+            if not validation_purpose and scored[0][0] >= RESTATEMENT_COVERAGE:
                 issues.append(("restatement_nearest",
                                f"gate/known: restatement. {int(scored[0][0] * 100)}% of this "
                                f"claim's content words already appear in {scored[0][1]}, which "
@@ -1887,7 +2045,9 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
         key = claim_key(claim.get("predicate"), claim.get("object"))
         if key != ("", ""):
             for item in known:
-                if claim_key(item.get("predicate"), item.get("object")) == key:
+                if (not validation_purpose
+                        and claim_key(item.get("predicate"), item.get("object")) == key
+                        and norm(item.get("regime")) == norm(claim.get("regime"))):
                     issues.append(("already_established",
                                    f"gate/known: already_established as {item['id']} "
                                    f"(same predicate and object)"))
@@ -1895,7 +2055,7 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
             # The same join against this project's own record. A loop that cannot
             # tell a new claim from last round's claim is a loop that will run the
             # same experiment until the round limit, so the record joins here too.
-            if key in (tried or {}):
+            if not validation_purpose and key in (tried or {}):
                 issues.append(("already_attempted",
                                f"gate/known: already_attempted as {tried[key]} "
                                f"(same predicate and object as an attempt this project ran)"))
@@ -1933,7 +2093,11 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
     if bad_sources:
         problems.append(f"gate/novelty: {len(bad_sources)} source(s) without both a url and a "
                         f"quote; a source is a place and a sentence, not a title")
-    if verdict == "already_tested":
+    local_query = str(claim.get("statement") or "")
+    local_hits = rank_rows([row for row in known if citable(row, profile)], local_query)
+    local_checked = (profile.get("prior") == "corpus" and bool(local_hits)
+                     and prior_status == "argued")
+    if verdict == "already_tested" and not validation_purpose:
         novelty_status = "already_tested"
         first = sources[0] if sources and isinstance(sources[0], dict) else {}
         where = f" ({first.get('url')})" if first.get("url") else ""
@@ -1947,7 +2111,9 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
         problems.append("gate/novelty: queries were listed but this agent has no search tool, "
                         "so the searches did not happen")
     elif profile.get("novelty", "record") == "require":
-        if not gate_claim.has_web:
+        if not gate_claim.has_web and local_checked:
+            novelty_status = "corpus_checked"
+        elif not gate_claim.has_web:
             novelty_status = "unsupported"
             problems.append('gate/novelty: [profile].novelty = "require" and this agent has '
                             "no web tool, so the required literature check cannot run")
@@ -1972,14 +2138,16 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
             novelty_status = "searched"
     elif queries:
         novelty_status = "recorded"
+    elif not gate_claim.has_web and local_checked:
+        novelty_status = "corpus_checked"
 
     facts_out = {
         "mode": mode,
         "coverage": coverage,
         "inspection_risk": risk,
-        # A blind claim was never computed from data, so it needs no holdout to
-        # count. Any other claim can only count by surviving rows it never saw.
-        "confirmatory": mode == "blind",
+        # Exposure is provenance; it never establishes confirmation by itself.
+        "confirmatory": False,
+        "confirmation_limits": ["proposal_only", "verifier_not_run"],
         "holdout": holdout_state,
         "holdout_scope": scope,
         "holdout_files": sorted(held),
@@ -1994,6 +2162,10 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
         "novelty_verdict": verdict or None,
         "novelty_queries": len(queries),
         "novelty_sources": len(sources),
+        "novelty_scope": "offline_corpus" if novelty_status == "corpus_checked" else "reported_search",
+        "novelty_local_query": local_query if local_checked else "",
+        "novelty_local_hits": [row["id"] for row in local_hits[:TABLE_SHOWN]] if local_checked else [],
+        "purpose": purpose,
     }
     return problems, facts_out
 
@@ -2076,6 +2248,7 @@ def validate_proposal(prop_dir: Path, facts: dict, profile: dict, known: list,
         return "invalid", [f"missing files: {', '.join(missing)}"], {}, {}
 
     problems = []
+    problems.extend(decision_contract_errors(spec))
     for key in ("id", "title", "plan", "code", "verifier"):
         if not spec.get(key):
             problems.append(f"experiment.toml missing '{key}'")
@@ -2185,6 +2358,9 @@ REVIEW_PROMPT = """You are the reader who decides whether compute is worth spend
 # The prediction it claims to overturn
 {expectation}
 
+# Experiment purpose
+{purpose}: {purpose_reason}
+
 # What this project already knows (its prior-art table)
 {known}
 
@@ -2198,15 +2374,17 @@ Would a competent reader in this field learn something they do not already know?
 - `contribution`: it could change what such a reader believes.
 - `unclear`: you cannot tell from what you were given.
 
-A conformance test against a law imported from another field is a contribution
-when the law is not obviously true for this kind of record. It is trivial when
-the law is a restatement of a definition, or when the record was chosen because
-it is known to obey it.
+Judge mechanistic discrimination, measurement validity, replication value, and
+relevance to the stated biological question. A distribution fit alone is weak
+evidence without a generative explanation, eligible measurements, and controls.
+For a replication, negative_control, measurement_validation or measurement_audit, judge whether it
+provides a necessary independent check or useful diagnosis. Expected outcomes
+and established prior work do not make a well-motivated control trivial.
 
-Do not be polite. "Papers in the dominant language earn more points", "the top
-fifth of papers holds most points", and "bigger teams give each author a smaller
-share" are trivial unless the size or the sign is surprising. A claim that a
-reader could have written down before seeing the data is not a contribution.
+Judge information gained relative to the stated purpose. A discovery should
+distinguish plausible explanations. A control may establish whether a measurement
+or algorithm can be trusted even when the expected outcome is known. Do not
+require a surprising sign merely to approve a necessary diagnostic experiment.
 
 Reply with one JSON object and nothing else:
 {{"verdict": "contribution|known|trivial|unclear", "reason": "one sentence"}}
@@ -2233,7 +2411,8 @@ def parse_review(text: str) -> dict:
 
 
 def review_claim(statement: str, falsifier: str, known: list, profile_name: str,
-                 timeout: int = 600, expectation: str = "") -> dict:
+                 timeout: int = 600, expectation: str = "", purpose: str = "discovery",
+                 purpose_reason: str = "") -> dict:
     """Ask a separate agent whether the claim is worth compute.
 
     The proposer optimises against the gate, and the gate is mechanical: it can
@@ -2247,6 +2426,7 @@ def review_claim(statement: str, falsifier: str, known: list, profile_name: str,
     prompt = REVIEW_PROMPT.format(statement=statement or "(missing)",
                                   falsifier=falsifier or "(missing)",
                                   expectation=expectation or "(none stated)",
+                                  purpose=purpose, purpose_reason=purpose_reason or "(none stated)",
                                   known=known_text)
     scratch = Path(tempfile.mkdtemp(prefix="dshrh-review-"))
     t0 = time.time()
@@ -2374,7 +2554,7 @@ def own_results_brief(limit: int = 10, per_question: int = 2) -> str:
     rows = []
     for aid, rec in index().items():
         fin = rec.get("finished") or {}
-        if fin.get("status") not in ("passed", "rejected"):
+        if fin.get("status") not in ("passed", "rejected", "inconclusive"):
             continue
         claim = fin.get("claim") or {}
         text = str(claim.get("statement") or fin.get("title") or "").strip()
@@ -2397,16 +2577,23 @@ def own_results_brief(limit: int = 10, per_question: int = 2) -> str:
             per_question = 1
         lines.append(f"### {q} — {len(qr)} attempt(s), {passed} passed")
         for aid, status, text, conf, _q, _fin in qr[-per_question:]:
-            mark = "PASSED" + (" blind" if conf else "") if status == "passed" else "REJECTED"
+            mark = ("PASSED" + (" confirmatory" if conf else "") if status == "passed"
+                    else status.upper())
             lines.append(f"- `{aid}` {mark}: {text[:300]}")
+            metrics = (_fin.get("result") or {}).get("metrics") or {}
+            if metrics:
+                lines.append("  measured: " + json.dumps(metrics, sort_keys=True)[:500])
         for item in _contested(qr):
             lines.append(f"- contested: {item}")
         lines.append("")
     passed = sum(1 for r in rows if r[1] == "passed")
-    lines.append(f"That is {passed} passed and {len(rows) - passed} rejected. Build on the "
+    rejected = sum(1 for r in rows if r[1] == "rejected")
+    inconclusive = sum(1 for r in rows if r[1] == "inconclusive")
+    lines.append(f"That is {passed} passed, {rejected} rejected and {inconclusive} inconclusive. Build on the "
                  f"passed ones and do not restate a rejected claim unchanged. Where a "
                  f"quantity is marked contested, the record holds two signs for it and "
-                 f"neither is settled.")
+                 f"neither is settled. Inconclusive measurements establish neither support "
+                 f"nor falsification; use them to design a more informative test.")
     return "\n".join(lines).rstrip()
 
 
@@ -2625,7 +2812,9 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         review = review_claim(str(body.get("statement") or ""),
                               str(body.get("falsifier") or ""), known,
                               profile_name, timeout=max(1800, timeout // 2),
-                              expectation=str(body.get("expectation") or ""))
+                              expectation=str(body.get("expectation") or ""),
+                              purpose=str(body.get("purpose") or "discovery"),
+                              purpose_reason=str(body.get("purpose_reason") or ""))
         (prop_dir / "review.json").write_text(json.dumps(review, indent=2))
         if not quiet:
             print(f"  review: {review['verdict']} — {review['reason']}")
@@ -3100,6 +3289,15 @@ holdout = 0.25
 mode = "content"
 salt = ""
 key = ""
+
+[verification]
+# Independently reviewed verifier SHA-256, pinned before proposal/run; empty means exploratory.
+trusted_verifier_sha256 = ""
+
+[execution]
+# An existing scientific environment. No package installs are performed by lab.
+# python = "/absolute/path/to/venv/bin/python"
+packages = []
 """
 
 
@@ -3149,7 +3347,7 @@ def cmd_init(args) -> None:
 
 
 def cmd_check(args) -> None:
-    """Everything that can be checked without running anything.
+    """Check setup without running a model or experiment.
 
     The question a person has before the first proposal is not "did the hashes
     change" but "is this project going to work": is the profile a profile, is the
@@ -3161,6 +3359,9 @@ def cmd_check(args) -> None:
     _, current = verify_l0()
     print(f"L0 intact: {len(current)} files match {lock['created_at']} lock")
     profile = problem_profile()
+    runtime = execution_runtime(profile)
+    print(f"execution: Python {runtime['python_version']} at {runtime['executable']}; "
+          f"declared distributions {runtime['packages'] or 'standard library only'}")
     kinds = ", ".join(profile["check_kinds"])
     against = ", ".join(profile["comparisons"])
     key = profile["split"].get("key") or ""
@@ -3346,6 +3547,14 @@ def cmd_audit(args) -> None:
             elif recorded and sha256_file(path) != recorded:
                 edited.append(f"{aid}: {role} {name} changed after the attempt was judged")
     check("code", not edited, "code and verifier hashes match the record", "; ".join(edited))
+    bad_snapshots = []
+    for aid in attempts:
+        for role, rec in (idx[aid].get("started", {}).get("protocol") or {}).items():
+            path = Path(rec["snapshot"])
+            if not path.is_file() or sha256_file(path) != rec["sha256"]:
+                bad_snapshots.append(f"{aid}: {role} snapshot changed or missing")
+    check("protocol snapshots", not bad_snapshots, "recorded source snapshots match their hashes",
+          "; ".join(bad_snapshots))
 
     # ---- the split that produced a holdout count still produces it
     #
@@ -3571,7 +3780,7 @@ def claim_record(spec: dict, profile: dict = None) -> dict:
 
     Provenance comes from the adopted proposal. An experiment written by hand has
     no proposal, so it is recorded as manual, which is your own pre-registration
-    and therefore confirmatory.
+    and its data exposure is unknown; confirmation is decided after verification.
     """
     prov = {}
     prov_path = spec["_dir"] / "provenance.json"
@@ -3590,7 +3799,7 @@ def claim_record(spec: dict, profile: dict = None) -> dict:
         # A hand-written experiment has no rendering record, so the only thing
         # known about what its author saw is whether it used any data at all.
         # Evidence of blindness is required, not assumed.
-        confirmatory = mode == "blind" or (mode == "manual" and not (claim.get("evidence") or []))
+        confirmatory = False
     # An attempt with no declared claim is not evidence about anything, whatever
     # view the person writing it had.
     if not str(claim.get("statement", "")).strip():
@@ -3601,6 +3810,8 @@ def claim_record(spec: dict, profile: dict = None) -> dict:
         "falsifier": claim.get("falsifier", ""),
         "check": claim.get("check"),
         "against": claim.get("against"),
+        "purpose": claim.get("purpose", "discovery"),
+        "purpose_reason": claim.get("purpose_reason", ""),
         "expectation": claim.get("expectation", ""),
         "law": claim.get("law", ""),
         "answers": claim.get("answers", ""),
@@ -3612,6 +3823,9 @@ def claim_record(spec: dict, profile: dict = None) -> dict:
         "p_confirm": spec.get("p_confirm"),
         "prior": prior_record(prior, gates),
         "novelty": {"status": gates.get("novelty_status", "none"),
+                    "scope": gates.get("novelty_scope", "unspecified"),
+                    "local_query": gates.get("novelty_local_query", ""),
+                    "local_hits": gates.get("novelty_local_hits", []),
                     "verdict": gates.get("novelty_verdict"),
                     "queries": novelty.get("queries", []),
                     "sources": novelty.get("sources", []),
@@ -3630,9 +3844,113 @@ def cmd_run(args, reproduces: str = None):
         return _cmd_run(args, reproduces)
 
 
+def execution_runtime(profile: dict) -> dict:
+    """Describe an existing interpreter and declared distributions; never install anything."""
+    configured = profile.get("execution") or {}
+    requested = str(configured.get("python") or sys.executable)
+    path = Path(requested).expanduser()
+    if path.is_absolute():
+        executable = str(path)
+    elif os.sep in requested:
+        executable = str((ROOT / path).absolute())
+    else:
+        executable = shutil.which(requested) or requested
+    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+        die(f"execution interpreter does not exist or is not executable: {requested}")
+    packages = list(dict.fromkeys(configured.get("packages") or []))
+    probe = '''import importlib.metadata, json, platform, sys
+versions = {}
+missing = []
+for name in json.loads(sys.argv[1]):
+    try:
+        versions[name] = importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        missing.append(name)
+print(json.dumps({"python_version": platform.python_version(),
+                  "implementation": platform.python_implementation(),
+                  "packages": versions, "missing": missing}))
+'''
+    try:
+        proc = subprocess.run([executable, "-c", probe, json.dumps(packages)],
+                              capture_output=True, text=True, timeout=15)
+        info = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        die(f"cannot inspect execution interpreter {requested}: {exc}")
+    if not isinstance(info, dict):
+        die(f"cannot inspect execution interpreter {requested}; check the existing environment")
+    if info.get("missing"):
+        die(f"execution environment lacks declared distributions: {', '.join(info['missing'])}. "
+            "Select a prepared environment or install them yourself; no packages were installed.")
+    return {"executable": executable, "executable_sha256": sha256_file(Path(executable)),
+            **info}
+
+
+def snapshot_protocol(spec: dict, run_dir: Path) -> dict:
+    """Freeze the declared protocol; hashes detect accidental changes, not hostile code."""
+    source = run_dir / "source"
+    source.mkdir()
+    paths = {"code": spec["_dir"] / spec["code"],
+             "verifier": spec["_dir"] / spec["verifier"],
+             "experiment": spec["_dir"] / "experiment.toml", "profile": PROBLEM}
+    provenance = spec["_dir"] / "provenance.json"
+    if provenance.is_file():
+        paths["provenance"] = provenance
+    manifest = {}
+    for role, original in paths.items():
+        name = {"code": "derive.py", "verifier": "verify.py", "experiment": "experiment.toml",
+                "profile": "problem.toml", "provenance": "provenance.json"}[role]
+        frozen = source / name
+        shutil.copy2(original, frozen)
+        manifest[role] = {"original": str(original), "snapshot": str(frozen),
+                          "sha256": sha256_file(frozen)}
+    if spec.get("_runtime"):
+        path = source / "runtime.json"
+        path.write_text(json.dumps(spec["_runtime"], indent=2))
+        manifest["runtime"] = {"original": str(path), "snapshot": str(path),
+                               "sha256": sha256_file(path)}
+    (source / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    spec["_sealed"] = manifest
+    spec["_claim_record"] = claim_record(spec)
+    return manifest
+
+
+def protocol_drift(spec: dict) -> list:
+    changed = []
+    for role, record in spec.get("_sealed", {}).items():
+        for location in ("original", "snapshot"):
+            path = Path(record[location])
+            if not path.is_file() or sha256_file(path) != record["sha256"]:
+                changed.append(f"{role}/{location}")
+    runtime = spec.get("_runtime") or {}
+    if runtime:
+        executable = Path(runtime["executable"])
+        if not executable.is_file() or sha256_file(executable) != runtime["executable_sha256"]:
+            changed.append("runtime/interpreter")
+    return changed
+
+
+def holdout_use_history(lock: dict, split: dict, profile: dict) -> tuple:
+    """A failed verifier invocation also spends a holdout; all experiments share it."""
+    data_files = {rel: sha for rel, sha in lock["files"].items() if not is_corpus(rel, profile)}
+    identity = hashlib.sha256(json.dumps({"files": data_files, "split": split},
+                                       sort_keys=True).encode()).hexdigest()
+    previous = [event["attempt"] for event in events()
+                if event.get("event") == "verifier_started"
+                and event.get("evaluation_id") == identity]
+    # Old ledgers lack invocation receipts: don't silently make their holdout fresh.
+    for aid, pair in index().items():
+        started = pair.get("started", {})
+        if started.get("l0_files_sha") == l0_digest(lock["files"]):
+            if pair.get("finished") and aid not in previous:
+                previous.append(aid)
+    return identity, sorted(set(previous))
+
+
 def _cmd_run(args, reproduces: str = None) -> None:
     profile = problem_profile()
     spec = load_spec(args.path)
+    runtime = execution_runtime(profile)
+    spec["_runtime"] = runtime
     lock, l0_files = verify_l0()
     exp_id = spec["id"]
     claim = claim_record(spec, profile)
@@ -3668,6 +3986,16 @@ def _cmd_run(args, reproduces: str = None) -> None:
     for path in (code_path, verify_path):
         if not path.is_file():
             die(f"missing file: {path.relative_to(ROOT)}")
+    sealed = snapshot_protocol(spec, run_dir)
+    code_path = Path(sealed["code"]["snapshot"])
+    verify_path = Path(sealed["verifier"]["snapshot"])
+    spec["_trusted_verifier"] = bool(profile.get("trusted_verifier_sha256")
+                                     == sealed["verifier"]["sha256"])
+    if claim.get("proposal"):
+        provenance = json.loads((spec["_dir"] / "provenance.json").read_text())
+        pinned_at_proposal = (provenance.get("profile") or {}).get("trusted_verifier_sha256")
+        # A pin added after the proposer saw data is a review, not preregistration.
+        spec["_trusted_verifier"] &= pinned_at_proposal == sealed["verifier"]["sha256"]
 
     # The split is materialised before anything runs, so the code and the
     # verifier are handed two different views of the same immutable input. A
@@ -3680,6 +4008,8 @@ def _cmd_run(args, reproduces: str = None) -> None:
     (run_dir / "split.json").write_text(json.dumps(manifest, indent=2))
     required = {rel: info["holdout"] for rel, info in manifest["files"].items()
                 if info.get("holdout") and rel in (claim.get("evidence") or [])}
+    spec["_unkeyed_evidence"] = [rel for rel in required
+                                  if manifest["files"][rel]["split"] == "content (no key column)"]
     code_l0 = (run_dir / "visible") if manifest["active"] else (ROOT / lock["l0"])
 
     append({
@@ -3704,6 +4034,9 @@ def _cmd_run(args, reproduces: str = None) -> None:
                   "scope": manifest["scope"], "required": sorted(required)},
         "l0_files_sha": l0_digest(l0_files),
         "hashes": {"code": sha256_file(code_path), "verifier": sha256_file(verify_path)},
+        "protocol": sealed,
+        "runtime": runtime,
+        "trusted_verifier": spec["_trusted_verifier"],
     })
 
     env = dict(os.environ)
@@ -3712,16 +4045,17 @@ def _cmd_run(args, reproduces: str = None) -> None:
 
     t0 = time.time()
     try:
-        proc = subprocess.run([sys.executable, str(code_path)], cwd=spec["_dir"],
+        proc = subprocess.run([runtime["executable"], str(code_path)], cwd=spec["_dir"],
                               env=env, timeout=spec.get("timeout_s", 3600),
                               capture_output=True, text=True)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        (run_dir / "code.log").write_text(f"execution failed: {exc}\n")
         _finish(attempt, exp_id, depth, "crashed", {"error": "timeout"}, [], run_dir,
                 time.time() - t0, spec, run_in, lock, code_path, verify_path)
-        die(f"{attempt}: code timed out")
+        die(f"{attempt}: code execution failed: {exc}")
 
     (run_dir / "code.log").write_text(
-        f"$ {' '.join([sys.executable, spec['code']])}\nexit={proc.returncode}\n\n"
+        f"$ {' '.join([runtime['executable'], str(code_path)])}\nexit={proc.returncode}\n\n"
         f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}")
     duration = time.time() - t0
 
@@ -3732,11 +4066,18 @@ def _cmd_run(args, reproduces: str = None) -> None:
         print(proc.stderr[-2000:], file=sys.stderr)
         die(f"{attempt}: code exited {proc.returncode}")
 
+    changed = protocol_drift(spec)
+    if changed:
+        _finish(attempt, exp_id, depth, "crashed",
+                {"error": "protocol changed during derive", "changed": changed},
+                [], run_dir, duration, spec, run_in, lock, code_path, verify_path)
+        die(f"{attempt}: protocol changed during derive: {', '.join(changed)}")
+
     artifacts = []
     produced = spec.get("produces")
     if produced:
         path = out_dir / produced
-        if not path.is_file():
+        if not path.resolve().is_relative_to(out_dir.resolve()) or not path.is_file():
             _finish(attempt, exp_id, depth, "crashed",
                     {"error": f"declared artifact not produced: {produced}"},
                     [], run_dir, duration, spec, run_in, lock, code_path, verify_path)
@@ -3756,10 +4097,24 @@ def _cmd_run(args, reproduces: str = None) -> None:
     # gets them by name and by environment and nothing else changes for it.
     venv = dict(env)
     venv.update({"L0": str(ROOT / lock["l0"]), "HOLDOUT": str(HOLDOUT / attempt)})
-    vproc = subprocess.run([sys.executable, str(verify_path)],
-                           input=json.dumps(payload), cwd=spec["_dir"], env=venv,
-                           timeout=spec.get("timeout_s", 3600),
-                           capture_output=True, text=True)
+    evaluation_id, prior_uses = holdout_use_history(lock, split_spec, profile)
+    spec["_holdout_previous_uses"] = prior_uses
+    append({"event": "verifier_started", "attempt": attempt,
+            "started_at": now(), "evaluation_id": evaluation_id,
+            "previous_uses": prior_uses, "required": required,
+            "trusted_verifier": spec["_trusted_verifier"]})
+    try:
+        vproc = subprocess.run([runtime["executable"], str(verify_path)],
+                               input=json.dumps(payload), cwd=spec["_dir"], env=venv,
+                               timeout=spec.get("timeout_s", 3600),
+                               capture_output=True, text=True)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        (run_dir / "verifier.log").write_text(f"execution failed: {exc}\n")
+        _finish(attempt, exp_id, depth, "verifier_error",
+                {"error": "verifier execution failed", "detail": str(exc)},
+                artifacts, run_dir, time.time() - t0, spec, run_in, lock, code_path,
+                verify_path, "Verifier failure; no scientific verdict.")
+        die(f"{attempt}: verifier execution failed; recorded as verifier_error")
     (run_dir / "verifier.log").write_text(
         f"exit={vproc.returncode}\n--- stdout ---\n{vproc.stdout}\n"
         f"--- stderr ---\n{vproc.stderr}")
@@ -3782,18 +4137,28 @@ def _cmd_run(args, reproduces: str = None) -> None:
                       "not a rejected candidate.")
     else:
         verdict = _verdict_from_stdout(vproc.stdout)
-        if verdict is None:
+        verdict_errors = verdict_problems(verdict)
+        decision = None
+        if not verdict_errors:
+            decision_errors, decision = registered_decision(spec, verdict)
+            verdict_errors.extend(decision_errors)
+        if verdict_errors:
             status = "verifier_error"
-            result = {"error": "verifier output was not JSON", "raw": vproc.stdout[-2000:]}
-            conclusion = "The verifier produced unparseable output. Infrastructure failure."
+            result = {"error": "invalid verifier payload", "problems": verdict_errors,
+                      "raw": vproc.stdout[-2000:]}
+            conclusion = "The verifier payload violated the protocol. No scientific verdict."
         else:
             result = {"score": verdict.get("score"),
+                      "decision": decision,
                       "metrics": verdict.get("metrics", {}),
                       "diagnostics": verdict.get("diagnostics", {}),
                       "falsifier_triggered": verdict.get("falsifier_triggered")}
-            status = "passed" if verdict.get("passed") else "rejected"
+            status = ("passed" if verdict["passed"] is True else
+                      "rejected" if verdict["falsifier_triggered"] is True else "inconclusive")
             conclusion = verdict.get("conclusion") or (
-                "Claim held." if status == "passed" else "Claim did not hold.")
+                "Claim held." if status == "passed" else
+                "The declared falsifier was triggered." if status == "rejected" else
+                "The test was inconclusive: neither the claim nor its falsifier was established.")
             holdout = holdout_verdict(verdict, required, why)
 
     if not l0_intact:
@@ -3807,9 +4172,11 @@ def _cmd_run(args, reproduces: str = None) -> None:
         print(f"lab: L0 changed during the run: {', '.join(result['changed'])}; "
               f"this attempt is recorded as crashed", file=sys.stderr)
 
-    _finish(attempt, exp_id, depth, status, result, artifacts, run_dir,
-            duration, spec, run_in, lock, code_path, verify_path, conclusion, holdout,
-            l0_intact)
+    finished = _finish(attempt, exp_id, depth, status, result, artifacts, run_dir,
+                       time.time() - t0, spec, run_in, lock, code_path, verify_path,
+                       conclusion, holdout, l0_intact)
+    status = finished["status"]
+    result = finished["result"]
 
     print(f"{attempt}  d{depth}  {status}  mode {claim['mode']}")
     for key, value in (result.get("metrics") or {}).items():
@@ -3817,12 +4184,14 @@ def _cmd_run(args, reproduces: str = None) -> None:
     print(f"  holdout: {holdout['state']}  evaluated_on {holdout['evaluated_on']}"
           + (f"  {holdout['reported']}/{holdout['expected']} rows"
              if holdout["required"] else ""))
+    print(f"  standing: {'confirmatory' if finished['confirmatory'] else 'exploratory'}")
+    print(f"  limits: {', '.join(finished['confirmation_limits']) or 'none'}")
     print(f"  run: {run_dir.relative_to(ROOT)}")
-    if status == "verifier_error":
+    if status in ("verifier_error", "crashed"):
         # A crash in the code and a verifier that cannot produce a verdict are the
         # same kind of event: infrastructure, not a finding. The loop catches this
         # and carries on; a person running one experiment gets a nonzero exit.
-        die(f"{attempt}: no verdict from the verifier; recorded as verifier_error")
+        die(f"{attempt}: no valid scientific verdict; recorded as {status}")
     return attempt
 
 
@@ -3887,25 +4256,92 @@ def _verdict_from_stdout(text: str):
     return None
 
 
+def verdict_problems(verdict) -> list:
+    """Reject malformed facts before truthiness can turn them into a scientific pass."""
+    if not isinstance(verdict, dict):
+        return ["verdict must be a JSON object"]
+    errors = []
+    for key in ("passed", "falsifier_triggered"):
+        if type(verdict.get(key)) is not bool:
+            errors.append(f"{key} must be a JSON boolean")
+    if verdict.get("passed") is True and verdict.get("falsifier_triggered") is True:
+        errors.append("passed contradicts falsifier_triggered")
+    for key in ("metrics", "diagnostics"):
+        if key in verdict and not isinstance(verdict[key], dict):
+            errors.append(f"{key} must be an object")
+    metrics = verdict.get("metrics")
+    if verdict.get("score") is not None and not finite_number(verdict["score"]):
+        errors.append("score must be a finite number or null")
+    if not isinstance(metrics, dict):
+        errors.append("metrics must be an object")
+    elif "gap" in metrics and metrics["gap"] is not None:
+        value = metrics["gap"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append("metrics.gap must be numeric or null")
+    if "evaluated_on" in verdict and verdict["evaluated_on"] not in ("holdout", "full"):
+        errors.append("evaluated_on must be holdout or full")
+    if "holdout_n" in verdict and (type(verdict["holdout_n"]) is not int or verdict["holdout_n"] < 0):
+        errors.append("holdout_n must be a nonnegative integer")
+    def finite(value):
+        if isinstance(value, float):
+            return math.isfinite(value)
+        if isinstance(value, dict):
+            return all(finite(v) for v in value.values())
+        if isinstance(value, list):
+            return all(finite(v) for v in value)
+        return True
+    if not finite(verdict):
+        errors.append("numeric evidence must be finite; NaN and infinity are invalid")
+    return errors
+
+
 def _finish(attempt, exp_id, depth, status, result, artifacts, run_dir,
             duration, spec, run_in, lock, code_path, verify_path,
             conclusion="", holdout=None, l0_intact=None) -> None:
-    claim = claim_record(spec)
+    claim = dict(spec.get("_claim_record") or claim_record(spec))
     holdout = holdout or {"required": False, "expected": 0, "files": {},
                           "evaluated_on": "full", "reported": None, "state": "not_required"}
-    # A claim the proposer could not have computed needs no holdout. A claim it
-    # could have computed counts only if it survives rows it never saw, and the
-    # verdict has to say so for the run to be evidence rather than a summary.
+    changed = protocol_drift(spec)
+    if changed:
+        status = "crashed"
+        result = {"error": "protocol changed during run", "changed": changed}
+        conclusion = "The registered protocol changed during execution. Not evidence."
+    if l0_intact is None:
+        l0_intact = hash_tree(ROOT / lock["l0"]) == lock["files"]
+    if not l0_intact:
+        status = "crashed"
+        result = {"error": "L0 changed during the run"}
+        conclusion = "The frozen data changed during execution. Not evidence."
     claim["evaluated_on"] = holdout["evaluated_on"]
     claim["holdout_state"] = holdout["state"]
     claim["holdout_n"] = holdout["reported"]
-    claim["confirmatory"] = bool(claim["confirmatory"] or holdout["state"] == "honoured")
+    limits = []
+    if holdout["state"] != "honoured":
+        limits.append("no_honoured_holdout")
+    if not spec.get("_trusted_verifier"):
+        limits.append("verifier_not_independently_pinned")
+    if spec.get("_holdout_previous_uses"):
+        limits.append("holdout_previously_used")
+    if spec.get("_unkeyed_evidence"):
+        limits.append("declared_group_key_missing")
+    if run_in:
+        limits.append("upstream_artifacts_may_contain_adaptive_results")
+    if not claim.get("evidence") or set(claim["evidence"]) != set(holdout["files"]):
+        limits.append("not_all_evidence_held_out")
+    if status == "inconclusive":
+        limits.append("inconclusive_result")
+    elif status not in ("passed", "rejected"):
+        limits.append("no_valid_verdict")
+    if changed or not l0_intact:
+        limits.append("integrity_failure")
+    claim["confirmatory"] = not limits
+    claim["confirmation_limits"] = limits
     outcome = {"passed": 1.0, "rejected": 0.0}.get(status)
     p = claim.get("p_confirm")
     brier = None
     if outcome is not None and isinstance(p, (int, float)) and not isinstance(p, bool):
         brier = round((float(p) - outcome) ** 2, 4)
-    append({
+    record = {
         "event": "attempt_finished",
         "attempt": attempt,
         "experiment_id": exp_id,
@@ -3916,6 +4352,10 @@ def _finish(attempt, exp_id, depth, status, result, artifacts, run_dir,
         "p_confirm": p,
         "brier": brier,
         "confirmatory": claim["confirmatory"] and l0_intact is not False,
+        "confirmation_limits": limits,
+        "trusted_verifier": bool(spec.get("_trusted_verifier")),
+        "holdout_previous_uses": spec.get("_holdout_previous_uses", []),
+        "verification_scope": "trusted_checker" if spec.get("_trusted_verifier") else "agent_reported",
         "holdout": holdout,
         "l0_intact": l0_intact,
         "depth": depth,
@@ -3928,13 +4368,17 @@ def _finish(attempt, exp_id, depth, status, result, artifacts, run_dir,
         "artifacts": artifacts,
         "reproduce": {
             "l0": lock["l0"],
-            "python": platform.python_version(),
+            "python": (spec.get("_runtime") or {}).get("python_version", platform.python_version()),
+            "runtime": spec.get("_runtime", {}),
             "platform": platform.platform(),
-            "command": f"{Path(sys.executable).name} {spec['_path']}/{spec['code']}",
-            "hashes": {"code": sha256_file(code_path),
-                       "verifier": sha256_file(verify_path)},
+            "command": f"{(spec.get('_runtime') or {}).get('executable', sys.executable)} {spec['_path']}/{spec['code']}",
+            "hashes": {role: ((spec.get("_sealed") or {}).get(role) or {}).get("sha256")
+                       or (sha256_file(path) if path.is_file() else "")
+                       for role, path in (("code", code_path), ("verifier", verify_path))},
         },
-    })
+    }
+    append(record)
+    return record
 
 
 def prior_report(profile) -> list:
@@ -4048,6 +4492,9 @@ def cmd_report(args) -> None:
     passed_ids = [a for a in primary
                   if (primary[a].get("finished") or {}).get("status") == "passed"]
     failed_ids = [a for a in primary if a not in passed_ids and a not in dropped]
+    rejected_ids = [a for a in failed_ids if primary[a].get("finished", {}).get("status") == "rejected"]
+    inconclusive_ids = [a for a in failed_ids if primary[a].get("finished", {}).get("status") == "inconclusive"]
+    unresolved = len(failed_ids) - len(rejected_ids) - len(inconclusive_ids)
     lines += ["## Evidence", "",
               f"- attempts: {len(primary)}  ({', '.join(sorted(primary)) or 'none'})",
               f"  - confirmatory, blind: {len(blind)}  ({', '.join(sorted(blind)) or 'none'})",
@@ -4060,12 +4507,15 @@ def cmd_report(args) -> None:
               "",
               "Standing is how an attempt was adjudicated; verdict is what it found. "
               f"Of the {len(primary)} attempts, {len(passed_ids)} passed and "
-              f"{len(failed_ids)} did not — a falsified claim is a result, and it is "
-              "counted as one.",
+              f"{len(failed_ids)} did not pass. Among the latter, {len(rejected_ids)} triggered "
+              f"their falsifier, {len(inconclusive_ids)} were inconclusive, and {unresolved} "
+              "were execution failures or unfinished attempts. Inconclusive tests establish "
+              "neither support nor falsification and receive no binary calibration score.",
               "",
-              "A blind attempt needs no holdout: the proposer never saw a value. A "
-              "held-out attempt was proposed from data and counts only because it "
-              "survived rows it did not see.",
+              "Confirmation requires an independently pinned checker, a first-use holdout "
+              "covering every evidence file, valid payload and intact data/protocol. "
+              "Blindness alone and an agent-written verifier are insufficient. The pin "
+              "records a trust decision; it does not prove that a checker is correct.",
               ""]
 
     by_mode = {}
@@ -4178,6 +4628,8 @@ def cmd_report(args) -> None:
             f"{hold.get('reported')} of {hold.get('expected')} held-out rows, "
             f"scope {claim.get('scope')})",
             f"- confirmatory: {claim.get('confirmatory')}",
+            f"- confirmation limits: {', '.join(fin.get('confirmation_limits', [])) or 'none recorded'}",
+            f"- verification scope: {fin.get('verification_scope', 'legacy record')}",
             f"- depth: {fin.get('depth', started.get('depth'))}",
             *(["- built on: " + ", ".join(
                 f"`{dep}` (as {info.get('attempt')})"
@@ -4349,6 +4801,7 @@ def digest_facts(profile) -> dict:
             "evaluated_on": claim.get("evaluated_on"), "confirmatory": fin.get("confirmatory"),
             "holdout_n": claim.get("holdout_n"), "gap": metrics.get("gap"),
             "decisive": metrics.get("decisive"), "brier": fin.get("brier"),
+            "metrics": metrics,
             "depth": fin.get("depth", 0), "reproduces": repro.get(aid),
             "retracted": aid in dropped, "conclusion": (fin.get("conclusion") or "").strip(),
             "experiment": fin.get("experiment_id") or "",
@@ -4361,6 +4814,7 @@ def digest_facts(profile) -> dict:
     live = [r for r in primary if not r["retracted"]]
     passed = [r for r in live if r["status"] == "passed"]
     failed = [r for r in live if r["status"] == "rejected"]
+    inconclusive = [r for r in live if r["status"] == "inconclusive"]
     surfaced = [r for r in live if r["status"] == "crashed"]
     # Two attempts can assert the same sentence — a reproduction, a re-run, or the
     # same idea proposed twice. Counting them as two findings is the exact error the
@@ -4389,7 +4843,7 @@ def digest_facts(profile) -> dict:
         if sha and idx[aid].get("finished"):
             versions.setdefault(sha, []).append(aid)
     return {"rows": rows, "primary": primary, "live": live, "passed": passed,
-            "clusters": clusters, "failed": failed, "crashed": surfaced,
+            "clusters": clusters, "failed": failed, "inconclusive": inconclusive, "crashed": surfaced,
             "retracted": [r for r in primary if r["retracted"]],
             "brier": (sum(briers) / len(briers)
                                                             if briers else None),
@@ -4499,9 +4953,10 @@ def cmd_digest(args) -> None:
         where = facts["loop_of"].get(row["id"])
         if row.get("confirmatory") and row.get("mode") == "blind":
             tag = "blind, confirmatory"
-        elif row.get("confirmatory") or row.get("holdout_state") in (
-                "honoured", "exercised", "partial"):
-            tag = "held-out verdict, sighted design"
+        elif row.get("confirmatory"):
+            tag = "confirmatory, independently pinned checker"
+        elif row.get("holdout_state") in ("honoured", "exercised", "partial"):
+            tag = "exploratory; reported holdout use"
         else:
             tag = "exploratory"
         line = (f"- `{row['id']}` **{row['title'] or row['statement'][:60]}** — "
@@ -4515,11 +4970,10 @@ def cmd_digest(args) -> None:
 
     if facts["passed"]:
         lines += ["## What holds", "",
-                  "**Blind, confirmatory**: the proposer never saw a value, so the "
-                  "held-out verdict is a prediction. **Held-out verdict, sighted "
-                  "design**: the claim was written after a sample, and its verdict comes "
-                  "from rows the proposer never saw — evidence, not a prediction. "
-                  "**Exploratory**: neither.", ""]
+                  "A passed result is a checker verdict, not a discovery. **Confirmatory** "
+                  "requires an independently pinned checker and a first-use complete holdout. "
+                  "**Exploratory** includes self-reported holdout checks and reused holdouts. "
+                  "Blindness alone does not establish confirmation.", ""]
         for cluster in facts["clusters"]:
             head = cluster["rows"][0]
             also = [r["id"] for r in cluster["rows"][1:]]
@@ -4539,8 +4993,8 @@ def cmd_digest(args) -> None:
                              f"this sentence")
         lines.append("")
     else:
-        lines += ["## What holds", "", "Nothing passed. That is a result too, and it is the "
-                  "honest one: the claims this project could state did not survive.",
+        lines += ["## What holds", "", "Nothing passed. No positive verdict is recorded; "
+                  "rejected, inconclusive and unexecuted claims are different outcomes.",
                   ""]
         if facts["retracted"]:
             lines += [f"One attempt passed and was retracted ({', '.join('`%s`' % r['id'] for r in facts['retracted'])}); "
@@ -4552,6 +5006,19 @@ def cmd_digest(args) -> None:
             lines += [fmt(row)]
             if row["falsifier"]:
                 lines += [f"  - the falsifier: {row['falsifier']}"]
+        lines.append("")
+
+    if facts["inconclusive"]:
+        lines += ["## What remains inconclusive", "",
+                  "These measurements established neither the claim nor its falsifier. "
+                  "They remain available for planning the next experiment and are excluded "
+                  "from binary calibration scores.", ""]
+        for row in facts["inconclusive"]:
+            lines.append(fmt(row))
+            if row["metrics"]:
+                lines.append("  - measured: " + json.dumps(row["metrics"], sort_keys=True)[:500])
+            if row["conclusion"]:
+                lines.append("  - interpretation: " + row["conclusion"][:500])
         lines.append("")
 
     if facts["deepest"]:
@@ -4569,9 +5036,9 @@ def cmd_digest(args) -> None:
 
     thin = []
     if not any(r["confirmatory"] for r in facts["live"]):
-        thin.append("No attempt is confirmatory: everything here was adjudicated on rows "
-                    "the proposer could read, so the report describes the data rather than "
-                    "testing a claim about it.")
+        thin.append("No attempt is confirmatory: the record lacks at least one of an independently "
+                    "pinned checker, first-use complete holdout, valid verdict or intact protocol. "
+                    "See each attempt's confirmation_limits.")
     if facts["fewest_holdout"] is not None and facts["fewest_holdout"] < 30:
         thin.append(f"The smallest held-out test used {facts['fewest_holdout']} rows. "
                     f"A test that thin can be passed by noise.")
@@ -4590,6 +5057,7 @@ def cmd_digest(args) -> None:
     lines += ["", "## The record", ""]
     lines.append(f"- {len(facts['primary'])} attempts, {len(facts['passed'])} passed, "
                  f"{len(facts['failed'])} rejected, {len(facts['crashed'])} crashed, "
+                 f"{len(facts['inconclusive'])} inconclusive, "
                  f"{len(facts['rows']) - len(facts['primary'])} reproduction(s), "
                  f"{len(facts['retracted'])} retracted; "
                  f"{len(facts['clusters'])} distinct claim(s) among the passes.")
@@ -4714,8 +5182,12 @@ like evidence.
 
 {cite}
 
-Everything between the markers is the paper, extracted from the publisher's
-full text. It is the only source you may quote.
+Everything between the markers is the supplied corpus document. It can be a
+curated evidence note rather than publisher full text. Source kind is
+{meta.get("quote_kind", "source_excerpt")}; access level is
+{meta.get("access_level", "unspecified")}. When it is a curator_summary, copy only
+a span from the note and describe it as a curator summary, never a publisher
+quotation. Preserve uncertainty, evidence type, and the organism/regime.
 
 === BEGIN PAPER {rel} ===
 {text}
@@ -4821,8 +5293,6 @@ def accept_extracted(item: dict, text: str, rel: str, sha: str, taken: set,
     key = claim_key(item.get("predicate"), item.get("object"))
     if key in taken:
         return None, "duplicate_predicate_object"
-    if _coverage(_words(statement), _words(canonical)) >= RESTATEMENT_COVERAGE:
-        return None, "statement_restates_quote"
     return ({
         "statement": statement,
         "predicate": " ".join(str(item["predicate"]).split()),
@@ -4833,8 +5303,13 @@ def accept_extracted(item: dict, text: str, rel: str, sha: str, taken: set,
         "offset": found["offset"],
         "file_sha256": sha,
         "source": {"title": meta.get("title", ""), "authors": meta.get("authors", []),
+                   "id": meta.get("id", ""), "source_kind": meta.get("source_kind", ""),
+                   "claim_status": meta.get("claim_status", "unspecified"),
                    "year": meta.get("year", ""), "url": meta.get("url", ""),
-                   "doi": meta.get("doi", ""), "licence": meta.get("licence", "")},
+                   "doi": meta.get("doi", ""), "licence": meta.get("licence", ""),
+                   "quote_kind": meta.get("quote_kind", "source_excerpt"),
+                   "access_level": meta.get("access_level", "unspecified"),
+                   "evidence_type": meta.get("evidence_type") or meta.get("evidence_level", "unspecified")},
         "agent": agent,
     }, "ok")
 
@@ -4878,14 +5353,7 @@ def cmd_claims_extract(args, profile: dict) -> None:
     done = {r.get("file") for r in existing if r.get("origin") == "extract"}
     taken = {claim_key(r.get("predicate"), r.get("object")) for r in existing}
     nxt = len(existing)
-    sources = {}
-    src_path = l0_dir() / str(profile["corpus"]) / "sources.json"
-    if src_path.is_file():
-        try:
-            for slug, rec in json.loads(src_path.read_text()).items():
-                sources[f"{profile['corpus']}/{slug}.txt"] = rec
-        except (json.JSONDecodeError, OSError):
-            pass
+    sources = corpus_metadata(profile)
 
     total_ok = total_bad = 0
     for rel in rels:
@@ -5029,7 +5497,8 @@ def cmd_claims(args) -> None:
             print(f"    predicate: {item['predicate']} | object: {item['object']}")
             print(f"    source: {src.get('title', '')} {src.get('url', '')}")
             if item.get("quote"):
-                print(f"    quote: \"{item['quote'][:160]}\"")
+                label = "curated note excerpt" if src.get("quote_kind") == "curator_summary" else "source excerpt"
+                print(f"    {label}: \"{item['quote'][:160]}\"")
             if item.get("file"):
                 print(f"    span: {item['file']} @{item.get('offset')} "
                       f"({len(item.get('quote') or '')} chars)")
@@ -5050,7 +5519,8 @@ def cmd_claims(args) -> None:
             state = quote_state(item)["state"]
             print(f"{item['id']}  {src.get('year', '')}  [{state}]  {item['statement']}")
             if item.get("quote"):
-                print(f"    quote: \"{item['quote'][:200]}\"")
+                label = "curated note excerpt" if src.get("quote_kind") == "curator_summary" else "source excerpt"
+                print(f"    {label}: \"{item['quote'][:200]}\"")
         print(f"\n{len(hits)} of {len(items)} rows, ranked by term overlap with "
               f"\"{args.query}\" (lexical, not semantic)")
         return
@@ -5085,6 +5555,10 @@ def cmd_claims(args) -> None:
                 f'prior = "corpus", so every row must quote a corpus file')
         if rel:
             path = l0_dir() / rel
+            if not path.resolve().is_relative_to(l0_dir().resolve()):
+                die(f"{rel}: a source file must remain inside L0")
+            if profile["prior"] == "corpus" and not is_corpus(rel, profile):
+                die(f"{rel}: source file is outside the declared corpus")
             if not path.is_file():
                 die(f"{rel} is not in L0")
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -5111,8 +5585,13 @@ def cmd_claims(args) -> None:
             "file": rel,
             "offset": offset,
             "source": {"title": src.get("title", ""), "authors": src.get("authors", []),
+                       "id": src.get("id", ""), "source_kind": src.get("source_kind", ""),
+                       "claim_status": src.get("claim_status", "unspecified"),
                        "year": src.get("year", ""), "url": src.get("url", ""),
-                       "doi": src.get("doi", ""), "licence": src.get("licence", "")},
+                       "doi": src.get("doi", ""), "licence": src.get("licence", ""),
+                       "quote_kind": src.get("quote_kind", "source_excerpt"),
+                       "access_level": src.get("access_level", "unspecified"),
+                       "evidence_type": src.get("evidence_type") or src.get("evidence_level", "unspecified")},
             "added_at": now(),
             "origin": "manual",
         }

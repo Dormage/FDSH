@@ -191,7 +191,7 @@ class TestHoldoutVerdict(unittest.TestCase):
         return {"t.csv": 60}
 
     def test_a_verdict_that_ignores_the_holdout_is_recorded_as_such(self):
-        out = lab.holdout_verdict({"passed": True, "evaluated_on": "full"}, self.required())
+        out = lab.holdout_verdict({"passed": True, "falsifier_triggered": False, "evaluated_on": "full"}, self.required())
         self.assertEqual(out["state"], "not_used")
         self.assertEqual(out["expected"], 60)
 
@@ -284,7 +284,7 @@ class TestEndToEnd(unittest.TestCase):
         (exp / "verify.py").write_text(verifier_body)
         return f"experiments/{name}"
 
-    def test_a_verifier_that_uses_the_holdout_makes_the_run_confirmatory(self):
+    def test_holdout_self_report_without_independent_checker_is_exploratory(self):
         self.run_lab("init", "--l0", "l0")
         verifier = textwrap.dedent("""
             import json, os, sys
@@ -308,7 +308,8 @@ class TestEndToEnd(unittest.TestCase):
         rec = lab.index()["exp-0001"]["finished"]
         self.assertEqual(rec["holdout"]["state"], "honoured")
         self.assertEqual(rec["claim"]["evaluated_on"], "holdout")
-        self.assertTrue(rec["confirmatory"])
+        self.assertFalse(rec["confirmatory"])
+        self.assertIn("verifier_not_independently_pinned", rec["confirmation_limits"])
 
     def test_a_verifier_that_ignores_the_holdout_leaves_the_run_exploratory(self):
         self.run_lab("init", "--l0", "l0")
@@ -334,7 +335,7 @@ class TestEndToEnd(unittest.TestCase):
             import json, os, sys
             p = json.load(sys.stdin)
             rows = open(os.path.join(p["holdout"], "t.csv")).read().splitlines()[1:]
-            json.dump({"passed": True, "evaluated_on": "holdout", "holdout_n": len(rows),
+            json.dump({"passed": True, "falsifier_triggered": False, "evaluated_on": "holdout", "holdout_n": len(rows),
                        "metrics": {"gap": 0.1}, "diagnostics": {},
                        "conclusion": "ok"}, sys.stdout)
         """)
@@ -358,7 +359,7 @@ class TestEndToEnd(unittest.TestCase):
         self.run_lab("init", "--l0", "l0")
         verifier = textwrap.dedent("""
             import json, sys
-            json.dump({"passed": True, "evaluated_on": "full",
+            json.dump({"passed": True, "falsifier_triggered": False, "evaluated_on": "full",
                        "metrics": {"gap": 1.0}, "diagnostics": {},
                        "conclusion": "ok"}, sys.stdout)
         """)
@@ -388,7 +389,7 @@ class TestEndToEnd(unittest.TestCase):
         self.run_lab("init", "--l0", "l0")
         verifier = textwrap.dedent("""
             import json, sys
-            json.dump({"passed": True, "evaluated_on": "full",
+            json.dump({"passed": True, "falsifier_triggered": False, "evaluated_on": "full",
                        "metrics": {"gap": 0.1}, "diagnostics": {},
                        "conclusion": "read everything"}, sys.stdout)
         """)
@@ -405,7 +406,7 @@ class TestEndToEnd(unittest.TestCase):
             import json, os, sys
             p = json.load(sys.stdin)
             rows = open(os.path.join(p["holdout"], "t.csv")).read().splitlines()[1:]
-            json.dump({"passed": True, "evaluated_on": "holdout", "holdout_n": len(rows),
+            json.dump({"passed": True, "falsifier_triggered": False, "evaluated_on": "holdout", "holdout_n": len(rows),
                        "metrics": {"gap": 0.5}, "diagnostics": {},
                        "conclusion": "ok"}, sys.stdout)
         """)
