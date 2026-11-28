@@ -1,0 +1,16 @@
+{
+  "files": {
+    "measurements.csv": {
+      "total": 420,
+      "visible": 322,
+      "holdout": 98,
+      "split": "ok",
+      "kind": "rows"
+    }
+  },
+  "active": true,
+  "holdout": 0.25,
+  "mode": "content",
+  "salt": "second-project",
+  "scope": "rows"
+}

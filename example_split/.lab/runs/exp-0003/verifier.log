@@ -1,0 +1,5 @@
+exit=0
+--- stdout ---
+{"conclusion": "On the 98 held-out rows, group B had mean response 13.4266 and group A had mean response 10.1779, a B-minus-A difference of 3.2487. The label-permutation null 95th-percentile difference was 0.8736, giving a one-sided permutation p-value of 4.99975e-05 and an observed-minus-null gap of 2.3751. The difference exceeded the permutation null, so the claim held on the held-out rows.", "diagnostics": {"evidence": ["measurements.csv"], "mean_A": 10.177891666666666, "mean_B": 13.426558, "n_A": 48, "n_B": 50, "permutations": 20000, "seed": 20261028}, "evaluated_on": "holdout", "falsifier_triggered": false, "holdout_n": 98, "metrics": {"alpha": 0.05, "decisive": "one_sided_permutation_p=4.99975e-05", "gap": 2.3751079916666678, "null_q95": 0.8735583416666668, "observed_diff": 3.2486663333333343, "permutation_p": 4.999750012499375e-05}, "passed": true}
+
+--- stderr ---

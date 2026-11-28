@@ -1,0 +1,12 @@
+metric,value
+n_rows,322
+n_A,162
+n_B,160
+mean_A,10.214285
+mean_B,13.427415
+observed_diff_B_minus_A,3.213130
+null_q95_diff,0.476256
+permutation_p_one_sided,0.00005000
+alpha,0.0500
+permutations,20000
+direction,B_minus_A

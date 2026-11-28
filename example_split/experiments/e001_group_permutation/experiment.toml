@@ -1,0 +1,39 @@
+id = "e001"
+title = "Group B mean response exceeds group A beyond label permutation"
+plan = """
+Read measurements.csv from L0, split rows into groups A and B, and compute the
+observed difference in mean response (B minus A). Build a one-sided
+label-permutation null by repeatedly shuffling the group labels across the
+observed responses (20,000 shuffles, fixed seed) and recomputing the B minus A
+mean difference each time. The claim holds when the observed difference exceeds
+the 95th percentile of that null, equivalently when the one-sided permutation
+p-value is below 0.05. The verifier repeats the same computation using only the
+held-out rows and reports the gap between the observed difference and the null
+95th-percentile threshold. The claim is falsified if, on the held-out rows, the
+B minus A difference is at or below the null 95th percentile (one-sided
+permutation p >= 0.05) or the observed difference is non-positive.
+"""
+code = "derive.py"
+verifier = "verify.py"
+produces = "results.csv"
+timeout_s = 120
+p_confirm = 0.97
+
+[claim]
+statement = "Group B has a larger mean response than group A by more than random permutation of the group labels would produce."
+falsifier = "On the held-out rows, the one-sided permutation p-value for a positive B-minus-A mean difference is at least 0.05, or the observed B-minus-A difference is zero or negative."
+check = "statistical"
+against = "null"
+scope = "rows"
+predicate = "B-minus-A mean difference exceeds the label-permutation null"
+object = "measurements.csv response values grouped by A and B"
+regime = "one-sided permutation test, 20,000 label shuffles, alpha=0.05"
+evidence = ["measurements.csv"]
+
+[prior]
+nearest = []
+difference = ""
+
+[novelty]
+queries = []
+sources = []

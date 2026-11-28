@@ -1,0 +1,32 @@
+# A second problem in a second project directory. Nothing in `lab` knows what
+# either one is about: this file plus l0/ is the entire definition.
+#
+# It exists to answer one question about the first project: is the spine a
+# general instrument, or a thing shaped around one dataset? A different input
+# shape, a different question, a different exposure and a different split salt,
+# and the spine is unchanged.
+
+[problem]
+question = """Does group B differ from group A on the response column, by more
+than permuting the group labels would produce?"""
+
+[profile]
+check_kinds = ["metric", "statistical"]
+comparisons = ["null", "target"]
+
+# No literature corpus here either, so prior art is recorded as absent rather
+# than invented.
+prior = "none"
+
+# The proposer is shown a small sample, not the shape only. With a holdout in
+# force that is no longer a licence to describe the sample: a claim read off
+# those rows has to survive the held-out ones.
+exposure = "sampled"
+
+[split]
+# 420 rows, so a quarter is 105 and both sides clear the minimum comfortably.
+# This is what a usable holdout looks like, as opposed to the 13-row first
+# project where it is five edges and the report says so.
+holdout = 0.25
+mode = "content"
+salt = "second-project"

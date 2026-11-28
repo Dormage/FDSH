@@ -1,0 +1,43 @@
+{
+  "proposal": "p0001",
+  "problem": "Does group B differ from group A on the response column, by more than permuting the group labels would produce?",
+  "profile": {
+    "question": "Does group B differ from group A on the response column, by more\nthan permuting the group labels would produce?",
+    "check_kinds": [
+      "metric",
+      "statistical"
+    ],
+    "comparisons": [
+      "null",
+      "target"
+    ],
+    "prior": "none",
+    "exposure": "sampled",
+    "split": {
+      "holdout": 0.25,
+      "mode": "content",
+      "salt": "second-project"
+    }
+  },
+  "exposure": "sampled",
+  "agent": {
+    "bin": "dsh",
+    "profile": "headless",
+    "web": true
+  },
+  "gates": {
+    "mode": "sampled",
+    "coverage": 0.0286,
+    "inspection_risk": "medium",
+    "confirmatory": false,
+    "holdout": "required",
+    "holdout_scope": "rows",
+    "holdout_files": [
+      "measurements.csv"
+    ],
+    "prior_status": "no_prior_source",
+    "novelty_status": "none",
+    "novelty_queries": 0
+  },
+  "adopted_at": "2026-10-28T22:26:55Z"
+}
