@@ -149,6 +149,59 @@ def _errors(answer, schema, validator, evidence_validator):
         "issues": evidence, "matches": list(matches)}
 
 
+def _reconcile_obligation(answer, schema, anchors):
+    """Preserve valid findings while accepting permutation of source references.
+
+    Only the obligation assessment contract opts in. A valid earlier explanation
+    remains the text of record when a continuation rewords it. Reference arrays
+    have set semantics; membership changes are still rejected by _preserve.
+    Raw endpoint transcripts remain untouched, and reconciliations get receipts.
+    """
+    if not schema.get("x-obligation-assessment") or not isinstance(answer, dict):
+        return answer, []
+    output = deepcopy(answer)
+    actions = []
+
+    def eligible(paths, name):
+        return name not in paths and not any(
+            invalid == "/" or name.startswith(invalid + "/") for invalid in paths)
+
+    def reorder_refs(before, after, key, pointer, invalid):
+        if not eligible(invalid, pointer):
+            return
+        old, new = before.get(key), after.get(key)
+        if not (isinstance(old, list) and isinstance(new, list)
+                and all(isinstance(value, str) for value in old + new)
+                and len(old) == len(set(old)) and len(new) == len(set(new))):
+            return
+        if old != new and set(old) == set(new):
+            after[key] = deepcopy(old)
+            actions.append({"path": pointer, "kind": "reference_permutation",
+                            "preserved_sha256": digest(old)})
+
+    for anchor in anchors:
+        previous = anchor["answer"]
+        if not isinstance(previous, dict):
+            continue
+        invalid = {row["path"] for row in anchor["issues"]}
+        if (eligible(invalid, "/explanation")
+                and isinstance(previous.get("explanation"), str)
+                and isinstance(output.get("explanation"), str)
+                and previous["explanation"] != output["explanation"]):
+            output["explanation"] = previous["explanation"]
+            actions.append({"path": "/explanation", "kind": "preserved_explanation",
+                            "preserved_sha256": digest(previous["explanation"])})
+        for name in ("evidence_ids", "protocol_fields"):
+            reorder_refs(previous, output, name, "/" + name, invalid)
+        old_missing = previous.get("missing_observation")
+        new_missing = output.get("missing_observation")
+        if (isinstance(old_missing, dict) and isinstance(new_missing, dict)
+                and "/missing_observation" not in invalid):
+            reorder_refs(old_missing, new_missing, "evidence_ids",
+                         "/missing_observation/evidence_ids", invalid)
+    return output, actions
+
+
 def _preserve(answer, schema, anchors):
     changed = sorted({path for anchor in anchors for path in changed_valid_fields(
         anchor["answer"], answer, schema, invalid=anchor["issues"])})
@@ -211,15 +264,18 @@ def _state(client, role, prompt, schema, images, validator, evidence_validator, 
                 raise
             state.update(state="completed_invalid_json", invalid_text=error.content)
             continue
-        _preserve(answer, schema, [*inherited, *state["anchors"]])
-        errors, evidence = _errors(answer, schema, validator, evidence_validator)
+        effective, reconciliations = _reconcile_obligation(
+            answer, schema, [*inherited, *state["anchors"]])
+        _preserve(effective, schema, [*inherited, *state["anchors"]])
+        errors, evidence = _errors(effective, schema, validator, evidence_validator)
         evidence_path = request.with_name(request.name.replace(".request.json", ".evidence.json"))
         if evidence_path.exists():
             if evidence_validator is None or _read(evidence_path) != evidence:
                 raise TaskContinuationError("task source-evidence receipt changed: " + evidence_path.name)
             ref["evidence"] = evidence_path.name
             ref["evidence_sha256"] = _sha(evidence_path)
-        state.update(state="completed_invalid_contract" if errors else "complete", answer=answer)
+        state.update(state="completed_invalid_contract" if errors else "complete",
+                     answer=effective, raw_answer=answer, reconciliations=reconciliations)
         if errors:
             state["anchors"].append(_anchor(answer, errors, ref))
     accepted_path = Path(client.transcript_dir) / (role + ".accepted.json")
@@ -227,7 +283,7 @@ def _state(client, role, prompt, schema, images, validator, evidence_validator, 
         accepted = _read(accepted_path)
         if (state["state"] != "complete" or accepted.get("context_sha256") != binding
                 or accepted.get("contract_version") != CONTRACT_VERSION
-                or accepted.get("output_sha256") != digest(state["answer"])):
+                or accepted.get("output_sha256") != digest(state["raw_answer"])):
             raise TaskContinuationError("accepted task output/contract changed: " + role)
         for key in ("request", "request_sha256", "response_sha256"):
             if accepted.get(key) != state["last"].get(key):
@@ -373,14 +429,21 @@ def _drive(client, role, prompt, validator, schema, images, evidence_validator,
         if state["state"] == "complete":
             if not readonly:
                 def guard(value):
-                    _preserve(value, schema, anchors)
-                    validator(value)
-                value = client.structured_call(current_role, current_prompt, guard, images,
-                                               schema=schema, evidence_validator=evidence_validator)
+                    effective, _ = _reconcile_obligation(value, schema, anchors)
+                    _preserve(effective, schema, anchors)
+                    validator(effective)
+                client.structured_call(current_role, current_prompt, guard, images,
+                                       schema=schema, evidence_validator=evidence_validator)
                 state = _state(client, current_role, current_prompt, schema, images,
                                validator, evidence_validator, anchors)
-            else:
-                value = state["answer"]
+            value = state["answer"]
+            if state.get("reconciliations"):
+                _save(root / f"reconciled-{ordinal:06d}.json", {
+                    "format": TASK_FORMAT,
+                    "source_request": state["last"]["request"],
+                    "raw_output_sha256": digest(state["raw_answer"]),
+                    "effective_output_sha256": digest(value),
+                    "transformations": state["reconciliations"]}, readonly)
             if ordinal or (root / "task.json").exists():
                 _save(root / "completed.json", {"format": TASK_FORMAT, "kind": "continued",
                     "role": current_role, "output_sha256": digest(value),
@@ -399,8 +462,9 @@ def _drive(client, role, prompt, validator, schema, images, evidence_validator,
                 print(f"[discovery] {role}: starting continuation work {current_role}",
                       file=sys.stderr, flush=True)
             def guard(value):
-                _preserve(value, schema, anchors)
-                validator(value)
+                effective, _ = _reconcile_obligation(value, schema, anchors)
+                _preserve(effective, schema, anchors)
+                validator(effective)
             if stop is not None and stop.is_set():
                 raise TaskPaused("task continuation cancelled before dispatch",
                                  _summary("cancelled", related, pending_role=current_role))
@@ -444,12 +508,15 @@ def _drive(client, role, prompt, validator, schema, images, evidence_validator,
                     "commitments. If the schema includes remove, mark only those explicitly listed "
                     "invalid extra properties true for deletion. Do not invent observations or results.\n" + canonical(plan))
                 def patch_guard(value):
-                    _preserve(_merge_patch(base, value["repairs"], value.get("remove", ())), schema, anchors)
+                    merged = _merge_patch(base, value["repairs"], value.get("remove", ()))
+                    effective, _ = _reconcile_obligation(merged, schema, anchors)
+                    _preserve(effective, schema, anchors)
                 repaired = _drive(client, repair_role, repair_prompt, patch_guard, plan["schema"],
                                   images, None, readonly, budget, related, allow_patch=False, continuation=True)
                 if not repaired["complete"]:
                     return repaired
-                base = _merge_patch(base, repaired["result"]["repairs"], repaired["result"].get("remove", ()))
+                merged = _merge_patch(base, repaired["result"]["repairs"], repaired["result"].get("remove", ()))
+                base, _ = _reconcile_obligation(merged, schema, anchors)
                 _preserve(base, schema, anchors)
                 errors, _ = _errors(base, schema, validator, None)
                 _save(root / f"repair-result-{ordinal:06d}-{repair_index:06d}.json",
