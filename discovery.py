@@ -49,6 +49,9 @@ from discovery_stream import (StreamError, read_chat_stream, CONTENT_LIMIT,
 from discovery_budget import (SourceBudgetError, budget_prompt, inspect_sources,
                               read_review_sources, repair_prompt)
 from discovery_evidence import EvidenceError, EvidenceReport
+from discovery_runtime import runtime_compatible
+from discovery_planning import PLANNING_FORMAT, SUFFICIENCY_POLICY
+from lab_jobs import process_identity
 
 
 ROOT = Path(__file__).resolve().parent
@@ -789,15 +792,21 @@ def model_config(path):
     requires_vision = research.get("image_derived_graphs", False)
     if type(requires_vision) is not bool:
         raise ContractError("research.image_derived_graphs must be a TOML boolean")
-    revisions = research.get("max_design_revisions", 1)
-    if type(revisions) is not int or not 0 <= revisions <= 2:
-        raise ContractError("research.max_design_revisions must be an integer from 0 to 2")
+    planning_mode = research.get("planning_mode", "single")
+    if planning_mode not in ("single", "legacy"):
+        raise ContractError("research.planning_mode must be single or legacy")
+    runtime_limit = research.get("max_runtime_seconds")
+    if runtime_limit is not None and (type(runtime_limit) is not int or runtime_limit < 1):
+        raise ContractError("research.max_runtime_seconds must be a positive integer when supplied")
+    revisions = research.get("max_design_revisions", 2)
+    if type(revisions) is not int or revisions < 0:
+        raise ContractError("research.max_design_revisions must be a nonnegative integer")
     implementation_revisions = research.get("max_implementation_revisions", 1)
-    if type(implementation_revisions) is not int or not 0 <= implementation_revisions <= 2:
-        raise ContractError("research.max_implementation_revisions must be an integer from 0 to 2")
+    if type(implementation_revisions) is not int or implementation_revisions < 0:
+        raise ContractError("research.max_implementation_revisions must be a nonnegative integer")
     compactions = research.get("max_implementation_compactions", 1)
-    if type(compactions) is not int or not 0 <= compactions <= 2:
-        raise ContractError("research.max_implementation_compactions must be an integer from 0 to 2")
+    if type(compactions) is not int or compactions < 0:
+        raise ContractError("research.max_implementation_compactions must be a nonnegative integer")
     review_mode = research.get("implementation_review", "bounded")
     if review_mode not in ("bounded", "whole"):
         raise ContractError("research.implementation_review must be bounded or whole")
@@ -818,6 +827,8 @@ def model_config(path):
             "timeout_s": timeout, "max_tokens": tokens, "temperature": temperature,
             "image_derived_graphs": requires_vision, "schema_retries": retries,
             "max_design_revisions": revisions, "max_implementation_revisions": implementation_revisions,
+            "planning_format": PLANNING_FORMAT if planning_mode == "single" else "legacy",
+            "max_runtime_seconds": runtime_limit,
             "max_implementation_compactions": compactions,
             "implementation_review_policy": review_policy,
             "max_tokens_limit": token_limit, "http_retries": http_retries,
@@ -905,6 +916,44 @@ class ModelClient:
                 records.append((int(match.group(1) or 1), path))
         return sorted(records)
 
+    @contextlib.contextmanager
+    def progress(self, name):
+        """Expose long inference waits without claiming the backend has stopped."""
+        started = time.monotonic()
+        stopped = threading.Event()
+        path = self.transcript_dir / (name + ".progress.jsonl")
+        identity = process_identity(os.getpid())
+
+        def emit(state):
+            elapsed = round(time.monotonic() - started, 1)
+            value = {"created_at": stamp(), "call": name, "pid": os.getpid(),
+                     "process_identity": identity, "state": state, "elapsed_s": elapsed}
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(canonical(value) + "\n")
+            print(f"[discovery] {name}: {state} ({elapsed:.1f}s)", file=sys.stderr, flush=True)
+
+        def report():
+            while not stopped.wait(30):
+                emit("waiting_for_endpoint")
+
+        emit("started")
+        reporter = threading.Thread(target=report, daemon=True)
+        reporter.start()
+        try:
+            yield
+        except BaseException:
+            stopped.set()
+            reporter.join()
+            emit("call_stopped; inspect terminal or partial response")
+            raise
+        else:
+            stopped.set()
+            reporter.join()
+            emit("response_received")
+        finally:
+            stopped.set()
+            reporter.join()
+
     @staticmethod
     def completed_content(response_obj):
         if (not isinstance(response_obj, dict) or not isinstance(response_obj.get("choices"), list)
@@ -913,9 +962,27 @@ class ModelClient:
         choice = response_obj["choices"][0]
         reason = choice.get("finish_reason")
         if reason not in (None, "stop"):
-            suffix = ("; no truncated content is accepted. Use smaller review work items or inspect the "
-                      "saved usage/reasoning and explicitly resume the pending task with a suitable budget"
-                      if reason == "length" else "")
+            suffix = ""
+            if reason == "length":
+                usage = response_obj.get("usage") or {}
+                usage = usage if isinstance(usage, dict) else {}
+                details = usage.get("completion_tokens_details") or {}
+                details = details if isinstance(details, dict) else {}
+                message = choice.get("message") or {}
+                message = message if isinstance(message, dict) else {}
+                content = message.get("content")
+                content_chars = len(content) if isinstance(content, str) else 0
+                # Report only numeric diagnostics, never the private reasoning text.
+                counts = []
+                for key, value in (("completion_tokens", usage.get("completion_tokens")),
+                                   ("reasoning_tokens", details.get("reasoning_tokens", usage.get("reasoning_tokens"))),
+                                   ("content_chars", content_chars)):
+                    if type(value) is int and value >= 0:
+                        counts.append(f"{key}={value}")
+                suffix = ("; " + ", ".join(counts) + ". Truncated output is retained as a failure receipt, "
+                          "not accepted as an answer. Supported planning/review stages split completed "
+                          "length failures into smaller checkpointed tasks; otherwise explicitly resume "
+                          "after inspecting the saved usage and request budget.")
             raise IncompleteResponseError(f"incomplete model response: finish_reason={reason}" + suffix, reason)
         message = choice.get("message")
         if not isinstance(message, dict):
@@ -999,7 +1066,7 @@ class ModelClient:
         """
         limit = self.config.get("http_retries", 2)
         streaming = json.loads(request.data).get("stream", False)
-        with self.slots, endpoint_slot(self.config):
+        with self.slots, endpoint_slot(self.config), self.progress(name):
             for ordinal in range(1, limit + 2):
                 prefix = self.transcript_dir / f"{name}.transport-{ordinal:03d}"
                 write_new(str(prefix) + ".started.json", {
@@ -1532,12 +1599,12 @@ still require the relevant observations. Return the exact JSON contract.
 """
 
 
-def validate_hypotheses(doc, source_ids):
+def validate_hypotheses(doc, source_ids, *, runtime_limit=7200, min_text=10):
     hypotheses = doc.get("hypotheses")
     if not isinstance(hypotheses, list) or len(hypotheses) > 3:
         raise ContractError("proposer must return at most three hypotheses")
     if not hypotheses:
-        text_field(doc, "abstain_reason", 10)
+        text_field(doc, "abstain_reason", min_text)
     seen = set()
     for hyp in hypotheses:
         if not isinstance(hyp, dict):
@@ -1550,16 +1617,18 @@ def validate_hypotheses(doc, source_ids):
                 "discovery", "algorithm", "replication", "measurement_audit", "measurement_validation", "negative_control"):
             raise ContractError("unknown experiment purpose")
         if hyp.get("purpose") == "algorithm":
-            text_field(hyp, "algorithm_outline", 20)
-            text_field(hyp, "computational_budget", 10)
+            text_field(hyp, "algorithm_outline", 20 if min_text == 10 else min_text)
+            text_field(hyp, "computational_budget", min_text)
         if hyp.get("data_scope", "development_data") not in ("synthetic_only", "development_data", "prospective_data"):
             raise ContractError("invalid experiment data_scope")
         if "execution_parameters" in hyp:
             parameters = hyp["execution_parameters"]
             if not isinstance(parameters, dict) or type(parameters.get("seed")) is not int:
                 raise ContractError("execution_parameters needs a fixed integer seed")
-            if type(parameters.get("runtime_seconds")) is not int or not 1 <= parameters["runtime_seconds"] <= 7200:
-                raise ContractError("execution_parameters.runtime_seconds must be between 1 and 7200")
+            seconds = parameters.get("runtime_seconds")
+            if type(seconds) is not int or seconds < 1 or (runtime_limit is not None and seconds > runtime_limit):
+                bound = f"between 1 and {runtime_limit}" if runtime_limit is not None else "a positive integer"
+                raise ContractError("execution_parameters.runtime_seconds must be " + bound)
             # TOML has no null. A protocol must survive JSON/TOML roundtripping.
             def parameter_value(value):
                 if value is None or not isinstance(value, (str, int, float, bool, list, dict)):
@@ -1587,7 +1656,7 @@ def validate_hypotheses(doc, source_ids):
         for key in ("statement", "mechanism", "prediction", "falsifier", "unit_of_analysis",
                     "difference", "primary_outcome", "baseline", "null_model",
                     "minimum_effect", "stopping_rule", "replication_plan"):
-            text_field(hyp, key, 10)
+            text_field(hyp, key, min_text)
         for key in ("required_data", "confounders", "negative_controls", "robustness_checks"):
             string_list(hyp, key, nonempty=True)
         cited = string_list(hyp, "nearest_prior_ids", nonempty=True)
@@ -1651,7 +1720,7 @@ def validate_vision(doc, packet):
     string_list(doc, "limitations", True)
 
 
-def validate_adjudication(doc, hypotheses):
+def validate_adjudication(doc, hypotheses, *, min_text=20):
     candidates = doc.get("candidates")
     if not isinstance(candidates, list):
         raise ContractError("reviewer must return candidates")
@@ -1674,7 +1743,7 @@ def validate_adjudication(doc, hypotheses):
             if not isinstance(response, dict):
                 raise ContractError("each risk response must be an object")
             text_field(response, "risk_id")
-            text_field(response, "explanation", 20)
+            text_field(response, "explanation", min_text)
             if response.get("handling") not in ("avoided_by_scope", "tested_directly", "requires_new_data"):
                 raise ContractError("unknown handling of a scientific risk")
     if seen != expected:
@@ -1724,8 +1793,11 @@ def prepare_data_profile(project, contract_path):
     return report
 
 
-def profiled_proposer_schema(source_ids, data_profile=None):
-    schema = role_schema("proposer", source_ids=source_ids)
+def profiled_proposer_schema(source_ids, data_profile=None, *, runtime_limit=7200, min_text=10):
+    schema = role_schema("proposer", source_ids=source_ids, runtime_limit=runtime_limit)
+    if min_text == 1:
+        from discovery_planning import minimal_text_schema
+        schema = minimal_text_schema(schema)
     if data_profile is None:
         return schema
     ids = [row["id"] for row in data_profile["contract"]["colonies"] if row["split"] == "development"]
@@ -1743,11 +1815,12 @@ def profiled_proposer_schema(source_ids, data_profile=None):
     return schema
 
 
-def validate_profiled_hypotheses(document, source_ids, data_profile=None):
-    hypotheses = validate_hypotheses(document, source_ids)
+def validate_profiled_hypotheses(document, source_ids, data_profile=None, *, runtime_limit=7200, min_text=10):
+    hypotheses = validate_hypotheses(document, source_ids, runtime_limit=runtime_limit, min_text=min_text)
     if data_profile is None:
         return hypotheses
-    problems = contract_issues(document, profiled_proposer_schema(source_ids, data_profile))
+    problems = contract_issues(document, profiled_proposer_schema(source_ids, data_profile,
+                                                               runtime_limit=runtime_limit, min_text=min_text))
     if problems:
         raise ContractError("profiled hypothesis input requirements are invalid: " + canonical(problems))
     ids = [row["id"] for row in data_profile["contract"]["colonies"] if row["split"] == "development"]
@@ -1840,13 +1913,19 @@ def run_round(project, config_path, corpus, question, brief_path, packet_path=No
                     shutil.copy2(contained(Path(packet_path).parent, view["image"]), target)
                 write_new(packet_dir / "packet.json", packet)
                 packet_path = packet_dir / "packet.json"
+            planning_policy = PLANNING_POLICY
+            if config.get("planning_format") == PLANNING_FORMAT:
+                planning_policy += "\n" + SUFFICIENCY_POLICY
+                if config.get("max_runtime_seconds") is not None:
+                    planning_policy += ("\nOperator execution ceiling: " + str(config["max_runtime_seconds"])
+                                        + " seconds per script. Register the actual required runtime within it.\n")
             write_new(destination / "settings.json", {**config, "question": question,
                                                        "brief_sha256": file_hash(destination / "brief.md"),
                                                        "images_supplied": bool(packet),
-                                                       "planning_policy": PLANNING_POLICY})
+                                                       "planning_policy": planning_policy})
             write_new(destination / "preflight.json", environment)
             context = planning_context(question, brief, retrieval, history, packet, environment,
-                                       planning_policy=PLANNING_POLICY, data_profile=data_profile)
+                                       planning_policy=planning_policy, data_profile=data_profile)
             freeze_round_inputs(destination, context)
             _continue_round(project, destination, config, context, retrieval, history, packet,
                             packet_path, execute, dsh_profile, timeout)
@@ -1866,9 +1945,20 @@ def planning_context(question, brief, retrieval, history, packet, environment=No
                + "\nAll data in this context have been seen during exploration. "
                  "Do not call a result from these data an independent confirmation.\n")
     if environment is not None:
-        context += ("\n# Registered execution environment and setup checks\n" + canonical(environment)
-                    + "\nUse only the declared installed packages. An unlisted library is not available "
-                      "to this experiment; propose a supported implementation or request a new environment.\n")
+        context += "\n# Registered execution environment and setup checks\n" + canonical(environment)
+        if "capabilities" in environment:
+            context += ("\nThe package inventory was measured in the interpreter that runs the experiment. "
+                        "declared_packages are requirements, not a complete inventory or an allowlist. "
+                        "Use observed installed libraries; do not infer absence from an empty requirement list. "
+                        "Your planning API has no shell, but the implementation agent and numerical executor "
+                        "read files and execute Python locally. Your own lack of tools is not an execution "
+                        "blocker. Do not invent infrastructure limitations. Missing observations remain "
+                        "different from available computation. Model HTTP timeouts do not limit experiment "
+                        "runtime; register a finite computation budget, including long batch jobs if needed.\n")
+        else:
+            # Historical contexts are rebuilt verbatim when resuming.
+            context += ("\nUse only the declared installed packages. An unlisted library is not available "
+                        "to this experiment; propose a supported implementation or request a new environment.\n")
     if planning_policy is not None:
         context += "\n# Frozen planning policy\n" + planning_policy
     if data_profile is not None:
@@ -2000,18 +2090,20 @@ def resume_round(project, round_id, config_path=None, execute=False, dsh_profile
         # Design amendments are bounded by the original round, not by how often
         # an interrupted operation is resumed. Legacy rounds had no such stage.
         revision_limit = settings.get("max_design_revisions", 0)
-        if type(revision_limit) is not int or not 0 <= revision_limit <= 2:
+        if type(revision_limit) is not int or revision_limit < 0:
             raise ContractError("frozen design revision budget is invalid")
         implementation_limit = settings.get("max_implementation_revisions", 0)
-        if type(implementation_limit) is not int or not 0 <= implementation_limit <= 2:
+        if type(implementation_limit) is not int or implementation_limit < 0:
             raise ContractError("frozen implementation revision budget is invalid")
         compaction_limit = settings.get("max_implementation_compactions", 0)
-        if type(compaction_limit) is not int or not 0 <= compaction_limit <= 2:
+        if type(compaction_limit) is not int or compaction_limit < 0:
             raise ContractError("frozen implementation compaction budget is invalid")
         config = {**config, "max_design_revisions": revision_limit,
                   "max_implementation_revisions": implementation_limit,
                   "max_implementation_compactions": compaction_limit,
-                  "implementation_review_policy": settings.get("implementation_review_policy", {"mode": "whole"})}
+                  "implementation_review_policy": settings.get("implementation_review_policy", {"mode": "whole"}),
+                  "planning_format": settings.get("planning_format", "legacy"),
+                  "max_runtime_seconds": settings.get("max_runtime_seconds")}
         for key in ("base_url", "name", "temperature", "image_derived_graphs", "reasoning_effort"):
             if settings.get(key) != config.get(key):
                 raise ContractError(f"resume cannot change scientific/model setting {key}; start a new round")
@@ -2136,7 +2228,7 @@ def recover_implementation(project, round_id, config_path=None, execute=False,
                                         packet_path, execute)
         except PreflightError as exc:
             raise ContractError(str(exc)) from exc
-        if canonical(current_setup.get("execution")) != canonical(environment.get("execution")):
+        if not runtime_compatible(environment.get("execution"), current_setup.get("execution")):
             raise ContractError("declared execution environment changed since planning")
         receipt = {"kind": "legacy_implementation_size_recovery", "round": record["round"],
                    "proposal": saved["proposal"]["proposal"], "protocol_sha256": record["protocol_sha256"],
@@ -2177,13 +2269,16 @@ def recover_implementation(project, round_id, config_path=None, execute=False,
             raise ContractError(f"{destination.name}: recovery stopped: {exc}; original artifacts and the consumed grant are retained") from exc
 
 
-def resume_review(project, round_id, config_path=None, execute=False, dsh_profile="headless", timeout=900):
+def resume_review(project, round_id, config_path=None, execute=False, dsh_profile="headless", timeout=900,
+                  additional_resumes=0):
     """Continue only a new bounded review checkpoint, never repeat a numerical attempt."""
     from discovery_review_recovery import load_pending_review
-    from discovery_review import validate_policy
+    from discovery_review import inspect_checkpoints, validate_policy
     project = Path(project).resolve()
     if type(timeout) is not int or timeout < 1:
         raise ContractError("authoring timeout must be positive")
+    if type(additional_resumes) is not int or additional_resumes < 0:
+        raise ContractError("additional review resumes must be a nonnegative integer")
     config = model_config(config_path or project / "discovery.toml")
     with project_lock(project) as state:
         rounds = (state / "rounds").resolve()
@@ -2202,8 +2297,15 @@ def resume_review(project, round_id, config_path=None, execute=False, dsh_profil
             raise ContractError("review resume cannot change the declared reviewer reasoning effort")
         config = {**config, "implementation_review_policy": policy}
         starts = sorted(destination.glob("review-resume-*.started.json"))
-        if len(starts) >= policy["max_resumes"]:
-            raise ContractError("frozen review-resume budget exhausted; preserved findings cannot be erased by another attempt")
+        extensions = []
+        for path in sorted(destination.glob("review-budget-extension-*.json")):
+            extension = read_json(path)
+            if (extension.get("protocol_sha256") != record["protocol_sha256"]
+                    or type(extension.get("additional_resumes")) is not int
+                    or extension["additional_resumes"] < 1):
+                raise ContractError("invalid review operational budget extension: " + path.name)
+            extensions.append(extension)
+        resume_budget = policy["max_resumes"] + sum(row["additional_resumes"] for row in extensions) + additional_resumes
         if any(not path.with_name(path.name.replace(".started.json", ".finished.json")).exists() for path in starts):
             raise ContractError("a previous review resume has no terminal receipt; inspect it before further work")
         input_receipt = read_json(destination / "inputs.json")
@@ -2219,7 +2321,7 @@ def resume_review(project, round_id, config_path=None, execute=False, dsh_profil
                 raise ContractError("data contract or permitted input view changed")
         packet_path = destination / "packet/packet.json" if settings.get("images_supplied") else None
         current_setup = setup_check(project, {**config, **({"api_key_env": ""} if not execute else {})}, packet_path, execute)
-        if canonical(current_setup.get("execution")) != canonical(read_json(destination / "preflight.json").get("execution")):
+        if not runtime_compatible(read_json(destination / "preflight.json").get("execution"), current_setup.get("execution")):
             raise ContractError("declared execution environment changed before review resume")
         # The checkpoint's exact ledger contains the original DSH profile.
         ledger = [json.loads(line) for line in (project / ".lab/ledger.jsonl").read_text().splitlines() if line.strip()]
@@ -2227,18 +2329,36 @@ def resume_review(project, round_id, config_path=None, execute=False, dsh_profil
                        and event.get("proposal") == saved["proposal"]["proposal"])
         if started.get("agent", {}).get("profile") != dsh_profile:
             raise ContractError("review resume must retain the original DSH profile")
+        client = ModelClient(config, destination / "calls")
+        try:
+            compatibility = inspect_checkpoints(
+                client, project / ".lab" / "proposals" / saved["proposal"]["proposal"],
+                saved["spec"], record, revision=saved["revision"], previous_reviews=saved["reviews"])
+        except (ValueError, OSError) as exc:
+            raise ContractError("review checkpoint compatibility failed before inference: " + str(exc)) from exc
+        if len(starts) >= resume_budget:
+            raise ContractError("review-resume budget exhausted; checkpoints are compatible and preserved. "
+                                "Use --additional-resumes 1 to grant another operational continuation "
+                                "without changing the protocol or repeating a numerical trial")
         receipt = {"round": record["round"], "proposal": saved["proposal"]["proposal"],
                    "revision": saved["revision"], "pending_file": saved["pending_file"],
-                   "review_policy": policy, "resumes_used": len(starts), "resumes_remaining": policy["max_resumes"] - len(starts),
+                   "review_policy": policy, "resumes_used": len(starts), "resumes_remaining": resume_budget - len(starts),
+                   "effective_resume_budget": resume_budget, "additional_resumes_requested": additional_resumes,
+                   "checkpoint_compatibility": compatibility,
+                   "execution_environment": current_setup.get("execution"),
                    "scientific_verdict": None, "eligible": True, "executed": False}
         if not execute:
             return receipt
+        if additional_resumes:
+            write_new(destination / f"review-budget-extension-{len(extensions) + 1:03d}.json", {
+                "created_at": stamp(), "additional_resumes": additional_resumes,
+                "protocol_sha256": record["protocol_sha256"], "previous_effective_budget": resume_budget - additional_resumes,
+                "scope": "operational review continuation only; no scientific, source or numerical-trial change"})
         tag = f"review-resume-{len(starts) + 1:03d}"
         write_new(destination / (tag + ".started.json"), {**receipt, "created_at": stamp(),
                   "pending_sha256": file_hash(destination / saved["pending_file"]), "model_config": config})
         append_event(project, {"event": "implementation_review_resumed", "round": record["round"], "receipt": tag})
         try:
-            client = ModelClient(config, destination / "calls")
             result = execute_in_lab(project, destination, record, dsh_profile, timeout, client, recovery_state=saved)
             write_new(destination / "execution.json", result)
             write_new(destination / "postmortem.json", interpret_execution(client, project, record, result))
@@ -2267,7 +2387,7 @@ def save_stage_output(destination, name, output):
     write_new(path, output)
 
 
-def _design_control_rows(document, key, controls, hypothesis):
+def _design_control_rows(document, key, controls, hypothesis, *, min_text=20):
     """Require explicit accounting without treating a model judgment as evidence."""
     rows = document.get(key)
     expected = {control["id"] for control in controls}
@@ -2275,37 +2395,43 @@ def _design_control_rows(document, key, controls, hypothesis):
             or len(rows) != len(expected) or {row.get("control_id") for row in rows} != expected):
         raise ContractError(f"{key} must account exactly once for every carried control ID")
     for row in rows:
-        text_field(row, "justification", 20)
+        text_field(row, "justification", min_text)
         fields = string_list(row, "protocol_fields", True)
         if not set(fields) <= set(hypothesis):
             raise ContractError(f"{key} references a protocol field that does not exist")
     return rows
 
 
-def validate_design_revision(document, original, source_ids, controls):
-    hypotheses = validate_hypotheses(document, source_ids)
+def validate_design_revision(document, original, source_ids, controls, *, draft=False, runtime_limit=7200):
+    hypotheses = validate_hypotheses(document, source_ids, runtime_limit=runtime_limit,
+                                    min_text=1 if draft else 10)
     if len(hypotheses) > 1 or (hypotheses and hypotheses[0]["id"] != original["id"]):
         raise ContractError("design revision must preserve the nominated hypothesis ID")
-    text_field(document, "change_summary", 20)
+    text_field(document, "change_summary", 1 if draft else 20)
     revised = hypotheses[0] if hypotheses else original
-    responses = _design_control_rows(document, "control_responses", controls, revised)
+    responses = _design_control_rows(document, "control_responses", controls, revised, min_text=1 if draft else 20)
     if any(row.get("disposition") not in ("addressed", "not_applicable", "requires_new_data") for row in responses):
         raise ContractError("invalid control disposition in design revision")
     if not hypotheses:
         return []
-    for key in (set(original) | set(revised)) - DESIGN_MUTABLE_FIELDS:
+    protected = ({"id", "statement", "prediction", "falsifier", "nearest_prior_ids", "purpose",
+                  "data_scope", "available_now", "uses_images", "input_requirements"} if draft else
+                 (set(original) | set(revised)) - DESIGN_MUTABLE_FIELDS)
+    for key in protected:
+        if key not in original and key not in revised:
+            continue
         if (key not in original or key not in revised
                 or canonical(original[key]) != canonical(revised[key])):
             raise ContractError(f"design revision changed protected protocol field: {key}; start a new round")
-    for key in DESIGN_APPEND_ONLY_FIELDS:
+    for key in (() if draft else DESIGN_APPEND_ONLY_FIELDS):
         if not set(original.get(key, [])) <= set(revised.get(key, [])):
             raise ContractError(f"design revision removed an existing {key} commitment")
     return hypotheses
 
 
-def validate_control_adjudication(document, hypotheses, previous, target, controls, outputs):
-    validate_adjudication(document, hypotheses)
-    _design_control_rows(document, "control_checks", controls, target)
+def validate_control_adjudication(document, hypotheses, previous, target, controls, outputs, *, min_text=20):
+    validate_adjudication(document, hypotheses, min_text=min_text)
+    _design_control_rows(document, "control_checks", controls, target, min_text=min_text)
     if any(row.get("status") not in ("resolved", "unresolved", "needs_new_data")
            for row in document["control_checks"]):
         raise ContractError("invalid control check status")
@@ -2327,7 +2453,7 @@ def validate_control_adjudication(document, hypotheses, previous, target, contro
 
 
 def revise_design(client, destination, config, context, outputs, hypotheses, adjudication, source_ids):
-    """Amend one draft, at most twice, before freezing any executable protocol.
+    """Amend one draft within its declared budget before freezing the protocol.
 
     Checkpoint names are stage-specific. Replaying this orchestration on resume
     reuses accepted responses without resetting either stage or schema budgets.
@@ -2351,6 +2477,22 @@ def revise_design(client, destination, config, context, outputs, hypotheses, adj
     target_id = original["id"]
     controls, revisions, blocks = [], [], []
     current = original
+    modern = config.get("planning_format") == PLANNING_FORMAT
+    runtime_limit = config.get("max_runtime_seconds") if modern else 7200
+    revision_options = {"draft": modern, "runtime_limit": runtime_limit}
+    review_options = {"min_text": 1} if modern else {}
+    if modern:
+        from discovery_planning import (DRAFT_AMENDMENT_POLICY, AMENDMENT_REVIEW_POLICY,
+                                        minimal_text_schema, single_protocol_schema)
+        reviser_prompt = DRAFT_AMENDMENT_POLICY + ("\nReturn the full amended hypothesis, change_summary, "
+            "and exactly one control_responses row for each carried control. Use an empty hypotheses "
+            "array with abstain_reason if the question cannot be made executable with these observations.")
+        reviewer_prompt = AMENDMENT_REVIEW_POLICY + ("\nReturn exactly one candidates entry per hypothesis, "
+            "control_checks for every carried ID, and risk_responses for every original fatal risk. "
+            "Preserve unrelated candidate decisions. next_experiment may name only the nominated "
+            "hypothesis with decision=advance, or null. Keep unresolved concrete defects in missing_controls.")
+    else:
+        reviser_prompt, reviewer_prompt = PROTOCOL_REVISER, CONTROL_ADJUDICATOR
 
     def carry(items):
         seen = {control["text"] for control in controls}
@@ -2362,7 +2504,7 @@ def revise_design(client, destination, config, context, outputs, hypotheses, adj
     carry(reviews[target_id]["missing_controls"])
     final_checks = {}
     for index in range(1, limit + 1):
-        if len(controls) > 32:
+        if not modern and len(controls) > 32:
             blocks.append("design review exceeds the 32-control budget; scope a new protocol")
             break
         stage = f"{index:02d}"
@@ -2372,19 +2514,28 @@ def revise_design(client, destination, config, context, outputs, hypotheses, adj
                     "carried_controls": controls, "prior_design_revisions": revisions,
                     "fatal_risk_ids": [f"{role}:{i}" for role in ("skeptic", "measurement_auditor")
                                        for i, _ in enumerate(outputs[role].get("fatal_risks", []))]}
+        revision_schema = role_schema("protocol_reviser", source_ids=source_ids, controls=controls,
+                                      target=current, runtime_limit=runtime_limit)
+        if modern:
+            revision_schema = single_protocol_schema(revision_schema)
         revision = client.structured_call(
             "protocol_reviser_" + stage,
-            context + "\n# Design revision evidence\n" + canonical(evidence) + "\n# Your task\n" + PROTOCOL_REVISER,
-            lambda doc: validate_design_revision(doc, current, source_ids, controls),
-            schema=role_schema("protocol_reviser", source_ids=source_ids, controls=controls, target=current))
+            context + "\n# Design revision evidence\n" + canonical(evidence) + "\n# Your task\n" + reviser_prompt,
+            lambda doc: validate_design_revision(doc, current, source_ids, controls, **revision_options),
+            schema=revision_schema)
         save_stage_output(destination, "protocol_reviser_" + stage, revision)
-        revised = validate_design_revision(revision, current, source_ids, controls)
+        revised = validate_design_revision(revision, current, source_ids, controls, **revision_options)
         audit = {"iteration": index, "hypothesis_id": target_id,
                  "before_sha256": digest(current), "after_sha256": digest(revised[0]) if revised else None,
                  "controls": [dict(control) for control in controls],
                  "revision_file": "protocol_reviser_" + stage + ".json",
                  "change_summary": revision["change_summary"],
                  "control_responses": revision["control_responses"]}
+        if modern:
+            audit["phase"] = "draft_before_execution"
+            audit["changed_fields"] = ({key: {"before": current.get(key), "after": revised[0].get(key)}
+                for key in sorted(set(current) | set(revised[0]))
+                if canonical(current.get(key)) != canonical(revised[0].get(key))} if revised else {})
         if not revised:
             blocks.append("design revision abstained: " + revision["abstain_reason"])
             audit["status"] = "abstained"
@@ -2403,12 +2554,16 @@ def revise_design(client, destination, config, context, outputs, hypotheses, adj
             break
         review_evidence = {**evidence, "nominated_hypothesis": current, "all_hypotheses": hypotheses,
                            "revision": revision}
+        review_schema = role_schema("control_adjudicator", hypotheses=hypotheses, controls=controls, target=current)
+        if modern:
+            review_schema = minimal_text_schema(review_schema)
         reviewed = client.structured_call(
             "control_adjudicator_" + stage,
             context + "\n# Revised design evidence\n" + canonical(review_evidence)
-            + "\n# Your task\n" + CONTROL_ADJUDICATOR,
-            lambda doc: validate_control_adjudication(doc, hypotheses, adjudication, current, controls, outputs),
-            schema=role_schema("control_adjudicator", hypotheses=hypotheses, controls=controls, target=current))
+            + "\n# Your task\n" + reviewer_prompt
+            + (f"\nAmendment {index} of {limit}; this is the final amendment.\n" if modern and index == limit else ""),
+            lambda doc: validate_control_adjudication(doc, hypotheses, adjudication, current, controls, outputs, **review_options),
+            schema=review_schema)
         save_stage_output(destination, "control_adjudicator_" + stage, reviewed)
         audit.update({"review_file": "control_adjudicator_" + stage + ".json",
                       "status": "reviewed", "control_checks": reviewed["control_checks"]})
@@ -2444,14 +2599,26 @@ def _continue_round(project, destination, config, context, retrieval, history, p
     source_ids = {hit["source"]["id"] for hit in retrieval["hits"]}
     data_profile_path = destination / "data_profile.json"
     data_profile = read_json(data_profile_path) if data_profile_path.exists() else None
-    validators = {"proposer": lambda doc: validate_profiled_hypotheses(doc, source_ids, data_profile), "skeptic": validate_audit,
+    modern = config.get("planning_format") == PLANNING_FORMAT
+    hypothesis_options = ({"runtime_limit": config.get("max_runtime_seconds"), "min_text": 1} if modern else {})
+    review_options = {"min_text": 1} if modern else {}
+    validators = {"proposer": lambda doc: validate_profiled_hypotheses(doc, source_ids, data_profile, **hypothesis_options), "skeptic": validate_audit,
                   "measurement_auditor": (lambda doc: validate_vision(doc, packet)) if packet else validate_audit}
     outputs, failures = {}, []
+
+    def planning_call(role, prompt):
+        if modern and role == "proposer":
+            from discovery_planning import propose_one
+            return propose_one(client, context, prompt,
+                               profiled_proposer_schema(source_ids, data_profile, **hypothesis_options),
+                               validators[role])
+        schema = (profiled_proposer_schema(source_ids, data_profile) if role == "proposer" else
+                  role_schema(role, source_ids=source_ids, packet=packet))
+        return client.structured_call(role, context + "\n# Your task\n" + prompt,
+                                      validators[role], images if role == "measurement_auditor" else None, schema)
+
     with ThreadPoolExecutor(max_workers=config["max_parallel"]) as executor:
-        pending = {executor.submit(client.structured_call, role, context + "\n# Your task\n" + prompt,
-                                   validators[role], images if role == "measurement_auditor" else None,
-                                   (profiled_proposer_schema(source_ids, data_profile) if role == "proposer" else
-                                    role_schema(role, source_ids=source_ids, packet=packet))): role
+        pending = {executor.submit(planning_call, role, prompt): role
                    for role, prompt in roles.items()}
         for future in as_completed(pending):
             role = pending[future]
@@ -2462,21 +2629,27 @@ def _continue_round(project, destination, config, context, retrieval, history, p
                 failures.append(f"{role}: {exc}")
     if failures:
         raise ContractError("; ".join(failures))
-    hypotheses = validate_profiled_hypotheses(outputs["proposer"], source_ids, data_profile)
+    hypotheses = validate_profiled_hypotheses(outputs["proposer"], source_ids, data_profile, **hypothesis_options)
     validate_audit(outputs["skeptic"])
     if packet:
         validate_vision(outputs["measurement_auditor"], packet)
     else:
         validate_audit(outputs["measurement_auditor"])
     if hypotheses:
-        adjudication = client.structured_call("adjudicator", context + "\n# Role outputs\n"
+        if modern:
+            from discovery_planning import adjudicate, minimal_text_schema
+            adjudication = adjudicate(client, context, ADJUDICATOR, outputs, hypotheses,
+                minimal_text_schema(role_schema("adjudicator", hypotheses=hypotheses)),
+                lambda doc: validate_adjudication(doc, hypotheses, **review_options))
+        else:
+            adjudication = client.structured_call("adjudicator", context + "\n# Role outputs\n"
                                    + canonical(outputs) + "\n# Your task\n" + ADJUDICATOR,
                                    lambda doc: validate_adjudication(doc, hypotheses),
                                    schema=role_schema("adjudicator", hypotheses=hypotheses))
     else:
         adjudication = {"candidates": [], "next_experiment": None,
                         "stop_reason": outputs["proposer"]["abstain_reason"]}
-    validate_adjudication(adjudication, hypotheses)
+    validate_adjudication(adjudication, hypotheses, **review_options)
     save_stage_output(destination, "adjudication", adjudication)
     hypotheses, adjudication, design_revisions, blocks = revise_design(
         client, destination, config, context, outputs, hypotheses, adjudication, source_ids)
@@ -2486,7 +2659,7 @@ def _continue_round(project, destination, config, context, retrieval, history, p
     selected_id = adjudication["next_experiment"]
     selected = next((h for h in hypotheses if h["id"] == selected_id), None)
     if selected and data_profile is not None:
-        validate_profiled_hypotheses({"hypotheses": [selected]}, source_ids, data_profile)
+        validate_profiled_hypotheses({"hypotheses": [selected]}, source_ids, data_profile, **hypothesis_options)
         blocks.extend(data_requirement_blocks(selected, data_profile))
     selected_review = next((c for c in adjudication["candidates"] if selected
                             and c["hypothesis_id"] == selected["id"]), {})
@@ -2536,8 +2709,24 @@ def _continue_round(project, destination, config, context, retrieval, history, p
                       and past.get("launch_retry_evidence"))
     if any(past["round"] not in retry_of for past in matching_history):
         blocks.append("identical hypothesis and context already recorded; do not recycle a trial")
+    status = "candidate_not_tested" if selected and not blocks else "needs_revision_or_data"
+    if modern and status != "candidate_not_tested":
+        decisions = adjudication.get("candidates", [])
+        missing_observations = (any(row["decision"] == "needs_new_data" for row in decisions)
+            or any(response.get("handling") == "requires_new_data" for row in decisions
+                   for response in row.get("risk_responses", []))
+            or any(row.get("status") == "needs_new_data" for row in design_revisions)
+            or any(check.get("status") == "needs_new_data" for row in design_revisions
+                   for check in row.get("control_checks", []))
+            or any(response.get("disposition") == "requires_new_data" for row in design_revisions
+                   for response in row.get("control_responses", []))
+            or any(not hyp["available_now"] and review["decision"] != "reject"
+                   for hyp in hypotheses for review in decisions if hyp["id"] == review["hypothesis_id"]))
+        status = ("needs_new_data" if missing_observations else "abstained" if not hypotheses else
+                  "rejected_before_execution" if decisions and all(row["decision"] == "reject" for row in decisions)
+                  else "needs_protocol_revision")
     record = {"schema_version": 1, "round": rid, "created_at": stamp(),
-              "status": "candidate_not_tested" if selected and not blocks else "needs_revision_or_data",
+              "status": status,
               "selected_hypothesis": selected, "hypotheses": hypotheses,
               "blocking_reasons": blocks, "stop_reason": adjudication.get("stop_reason", ""),
               "novelty_scope": "frozen_local_corpus_only", "confirmatory": False,
@@ -2552,6 +2741,9 @@ def _continue_round(project, destination, config, context, retrieval, history, p
               "implementation_review_policy": config.get("implementation_review_policy", {"mode": "whole"}),
               "retry_of_launch_failures": retry_of if not blocks else [],
               "adjudication": adjudication, "design_revisions": design_revisions}
+    if modern:
+        record["planning_format"] = PLANNING_FORMAT
+        record["scientific_verdict"] = None
     if data_profile is not None:
         from discovery_data import bounded_summary
         record.update(data_contract=data_profile["contract"], data_profile_sha256=digest(data_profile),
@@ -2665,26 +2857,69 @@ def check_binding(spec, record):
 
 
 def run_process(command, timeout):
-    """Keep code-generation or experiment children from outliving a timed-out run."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, start_new_session=True)
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as original:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            stdout, stderr = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
+    """Capture command receipts while forwarding live stage progress on stderr."""
+    with tempfile.TemporaryDirectory(prefix="fdsh-process-") as temporary:
+        stdout_path, stderr_path = (Path(temporary) / name for name in ("stdout", "stderr"))
+        process = None
+        handle_sigterm = threading.current_thread() is threading.main_thread()
+        previous_sigterm = signal.getsignal(signal.SIGTERM) if handle_sigterm else None
+
+        def interrupted(signum, _frame):
+            # lab and DSH use their own sessions, so lab must receive TERM and
+            # have time to unwind its children before its supervisor exits.
+            raise SystemExit(128 + signum)
+
+        def stop_group():
+            if process is None:
+                return
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
                 pass
-            stdout, stderr = process.communicate()
-        raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from original
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            finally:
+                # The leader can exit while a descendant ignores TERM.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+        with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
+            try:
+                if handle_sigterm:
+                    signal.signal(signal.SIGTERM, interrupted)
+                process = subprocess.Popen(command, stdout=out, stderr=err, start_new_session=True)
+                deadline = time.monotonic() + timeout
+                with stderr_path.open("r", encoding="utf-8", errors="replace") as progress:
+                    while process.poll() is None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        try:
+                            process.wait(timeout=min(1, remaining))
+                        except subprocess.TimeoutExpired:
+                            pass
+                        chunk = progress.read()
+                        if chunk:
+                            print(chunk, end="", file=sys.stderr, flush=True)
+                    chunk = progress.read()
+                    if chunk:
+                        print(chunk, end="", file=sys.stderr, flush=True)
+                # A command's successful exit does not grant its background
+                # descendants permission to keep computing or writing artifacts.
+                stop_group()
+            except BaseException as exc:
+                stop_group()
+                # The caller can retain partial logs even for Ctrl-C / SIGTERM.
+                exc.stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+                exc.stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+                raise
+            finally:
+                if handle_sigterm:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
+        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def _implementation_spec_commitments(spec):
@@ -2864,6 +3099,12 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None, 
                 "stdout": exc.stdout or "", "stderr": exc.stderr or "",
                 "scientific_verdict": None})
             raise ContractError(f"lab {tag} exceeded its {budget}s budget; process group stopped without a verdict") from exc
+        except (KeyboardInterrupt, SystemExit, OSError) as exc:
+            write_new(Path(destination) / f"lab-{tag}.json", {
+                "args": args, "status": "interrupted", "interruption": type(exc).__name__,
+                "stdout": getattr(exc, "stdout", "") or "",
+                "stderr": getattr(exc, "stderr", "") or "", "scientific_verdict": None})
+            raise
         write_new(Path(destination) / f"lab-{tag}.json", {"args": args, "returncode": proc.returncode,
                                                          "stdout": proc.stdout, "stderr": proc.stderr})
         verify_recovery_evidence()
@@ -2874,11 +3115,11 @@ def execute_in_lab(project, destination, record, profile, timeout, client=None, 
     if client is None:
         raise ContractError("execution requires a configured client for independent implementation review")
     limit = record.get("max_implementation_revisions", 0)
-    if type(limit) is not int or not 0 <= limit <= 2:
-        raise ContractError("frozen implementation revision budget must be an integer from 0 to 2")
+    if type(limit) is not int or limit < 0:
+        raise ContractError("frozen implementation revision budget must be a nonnegative integer")
     compaction_limit = record.get("max_implementation_compactions", 0)
-    if type(compaction_limit) is not int or not 0 <= compaction_limit <= 2:
-        raise ContractError("frozen implementation compaction budget must be an integer from 0 to 2")
+    if type(compaction_limit) is not int or compaction_limit < 0:
+        raise ContractError("frozen implementation compaction budget must be a nonnegative integer")
     if digest(selected) != record["protocol_sha256"]:
         raise ContractError("frozen discovery protocol hash changed before implementation")
     recovery_state = recovery_state or {}
@@ -3359,6 +3600,9 @@ def run_campaign(project, config_path, corpus, question, brief_path, packet_path
                 tested = execution.get("tested", False)
                 campaign["rounds"].append({"round": record["round"], "status": record["status"],
                                            "tested": tested, "execution_status": execution.get("status")})
+                if record["status"] == "needs_new_data":
+                    campaign["status"] = "needs_new_data"
+                    break
                 # Failed scientific tests still count as informative progress;
                 # crashes and unexecutable proposals use the stall budget.
                 progress = tested and execution.get("status") in ("passed", "failed", "rejected", "falsified", "inconclusive")
@@ -3397,28 +3641,30 @@ timeout_s = 900
 stream = true  # SSE; disable only for an endpoint that does not support streaming
 stream_total_timeout_s = 3600  # separate from the socket/idle timeout
 max_tokens = 32768
-max_tokens_limit = 32768  # an operator ceiling, not a claim about provider capacity
+max_tokens_limit = 65536  # an operator ceiling, not a claim about provider capacity
 schema_retries = 2  # completed JSON/schema errors only; no automatic timeout retry
 http_retries = 2  # 429/500/502/503 responses only; no timeout/504 retry
 temperature = 0.2
 
 [model.review]
-max_tokens = 16384  # smaller, checkpointed review work items
-# reasoning_effort = "low"  # explicit deployment-supported option; keeps reasoning enabled
+max_tokens = 65536  # independent budget for small, checkpointed review tasks
+# Omit reasoning_effort to keep the served model's default reasoning policy.
 
 [research]
 image_derived_graphs = true
+planning_mode = "single"  # one complete next experiment; saved older rounds retain their contract
 implementation_review = "bounded"  # whole retains the legacy three-call strategy
-max_design_revisions = 1  # bounded draft amendment before protocol freeze; 0 disables
+max_design_revisions = 2  # concrete amendments before protocol freeze; 0 disables
 max_implementation_revisions = 1  # fresh code proposal + three reviews; no scientific rule changes
 max_implementation_compactions = 1  # size-only authoring retry across the entire round, before review
+# max_runtime_seconds = 18000  # optional operator ceiling per numerical stage; omit for no global ceiling
 # data_contract = "data_contract.json"  # optional explicit colony, graph and width-join contract
 
 [research.review]
 finding_batch_size = 3  # every carried finding is assigned; none are discarded
 max_tasks = 128  # includes finite splits after a completed length response
 max_findings = 128
-max_resumes = 2  # explicit continuations of incomplete review, never numerical reruns
+max_resumes = 2  # default allowance; --additional-resumes can extend saved review work
 '''
 
 PROFILE_TEMPLATE = '''[problem]
@@ -3494,6 +3740,9 @@ def main():
     command.add_argument("--config", type=Path)
     command.add_argument("--packet", type=Path)
     command.add_argument("--execute", action="store_true", help="require frozen L0, imported claims, runtime and DSH")
+    command = sub.add_parser("status", help="read live round, inference and numerical-job progress without inference or a project lock")
+    command.add_argument("--project", required=True, type=Path)
+    command.add_argument("--round", help="optional round ID; omit to list the project's rounds")
     command = sub.add_parser("inspect-data", help="profile an explicit development data contract without model inference")
     command.add_argument("--project", required=True, type=Path)
     command.add_argument("--contract", type=Path, help="JSON contract; defaults to research.data_contract in discovery.toml")
@@ -3520,6 +3769,8 @@ def main():
     command.add_argument("--execute", action="store_true", help="resume pending review tasks and continue through execution gates")
     command.add_argument("--dsh-profile", default="headless")
     command.add_argument("--timeout", default=900, type=int)
+    command.add_argument("--additional-resumes", default=0, type=int,
+                         help="explicitly extend the operational review allowance, preserving the frozen protocol")
     for name, help_text in (("round", "three research roles, critique, and optional code execution"),
                             ("campaign", "repeat hypothesis, algorithm, execution and evidence-feedback cycles")):
         command = sub.add_parser(name, help=help_text)
@@ -3568,6 +3819,9 @@ def main():
                 print(args.out)
             else:
                 print(json.dumps(report, indent=2, ensure_ascii=False))
+        elif args.command == "status":
+            from discovery_status import status
+            print(json.dumps(status(args.project, args.round), indent=2, ensure_ascii=False))
         elif args.command == "resume":
             print(resume_round(args.project, args.round, args.config, args.execute, args.dsh_profile, args.timeout))
         elif args.command == "recover-implementation":
@@ -3575,7 +3829,7 @@ def main():
                                                    args.dsh_profile, args.timeout), indent=2, ensure_ascii=False))
         elif args.command == "resume-review":
             print(json.dumps(resume_review(args.project, args.round, args.config, args.execute,
-                                          args.dsh_profile, args.timeout), indent=2, ensure_ascii=False))
+                                          args.dsh_profile, args.timeout, args.additional_resumes), indent=2, ensure_ascii=False))
         elif args.command in ("round", "campaign"):
             project = args.project.resolve()
             kwargs = {"retrieval_limit": args.retrieval_limit, "execute": args.execute,

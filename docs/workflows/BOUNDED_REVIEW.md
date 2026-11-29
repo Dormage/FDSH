@@ -18,13 +18,13 @@ stream = true
 timeout_s = 900
 stream_total_timeout_s = 3600
 max_tokens = 32768
-max_tokens_limit = 32768
+max_tokens_limit = 65536
 schema_retries = 2
 http_retries = 2
 
 [model.review]
-max_tokens = 16384
-reasoning_effort = "low"
+max_tokens = 65536
+# Leave reasoning_effort unset to preserve the endpoint's default reasoning.
 
 [research]
 implementation_review = "bounded"
@@ -40,11 +40,12 @@ max_findings = 128
 max_resumes = 2
 ```
 
-The handoff reports a successful private-gateway `reasoning_effort="low"` probe.
-That option keeps reasoning enabled in the [public DeepSeek API](https://api-docs.deepseek.com/api/create-chat-completion/),
-but the private endpoint must support it too. Omit the effort option to retain
-the server's default reasoning behavior. The harness never automatically falls
-back to non-thinking mode. Remove the diagnostic `thinking=false` and
+The configuration above preserves the endpoint's default reasoning and reserves
+65,536 output tokens per review request. Task decomposition and source-evidence
+validation remain necessary at that budget: a larger allowance does not ensure
+a faithful quotation. Explicit effort options must be supported by the served
+endpoint; public API behavior alone does not establish private-gateway support.
+The harness never automatically falls back to non-thinking mode. Remove the diagnostic `thinking=false` and
 `chat_template_kwargs` settings; they are rejected rather than silently ignored.
 Choose the effort setting before a new round. For `resume-review`, preserve the
 original global and reviewer effort settings exactly, including whether they
@@ -106,11 +107,27 @@ into individual IDs. A received terminal `length` response can trigger the
 same finite split. Its content is never accepted as a completed answer. An
 atomic task that still cannot complete stops the review.
 
+A complete atomic answer that discloses additional blockers is different from
+an incomplete model response. Its concrete findings now produce an actionable
+`revise` report with `review_complete=false` and named
+`additional_findings_tasks`. The author can fix the known defects immediately;
+review does not need to enumerate every defect in already incorrect code before
+allowing that repair. All reported findings remain in the registry, and the
+revised implementation receives the complete checklist and every carried ID.
+Such a partial review can never authorize execution. A terminal `length` with
+no complete answer still needs continuation because it supplies no trustworthy
+review decision.
+
 Carried findings are assigned in small batches to fresh contexts of their
 original reviewer role. Every ID must be accounted for exactly once. There is
 no top-12 selection or silent omission. Unresolved findings retain a veto, and
-new findings remain reportable. The default registry holds 128 findings and is
-configurable up to 256. Exceeding it blocks execution with the task outputs
+new findings remain reportable. The default registry holds 128 findings. An
+operator can explicitly configure a larger finite integer allowance for the
+registry, task count or resume count; the defaults are not universal ceilings.
+The minimum task count is six to cover the initial checklist, the minimum
+registry size is one, and zero resumes disables continuation. Carried-finding
+batches remain limited to one through four IDs so individual calls stay small.
+Exceeding a frozen allowance blocks execution with the task outputs
 retained; it never discards inconvenient findings.
 
 Up to three tasks run in each wave. After a transport or contract failure, no
@@ -150,13 +167,64 @@ compaction budgets remain spent. If review subsequently requires a code repair,
 only the original remaining repair allowance applies. Adoption and execution
 still require a completed review without blockers.
 
+Eligibility now checks the exact task plan, every saved request and accepted
+response, source evidence and split receipts before any inference or resume
+grant is consumed. The `checkpoint_compatibility` inspection lists accepted and
+pending tasks. A contract mismatch is therefore reported during the read-only
+check rather than after a new model request.
+
+The documented local edit changing the finding allowance from three to eight
+does not require reauthoring. For an existing task, the harness can replay its
+original instruction and findings-array allowance, preserving the original
+request binding. Only this count and its corresponding array maximum can
+differ; source bytes, protocol, obligations, evidence, all other schema fields,
+model identity and scientific instructions must still match. This compatibility
+rule does not treat arbitrary prompt edits as harmless or relabel an old answer
+as having satisfied a new contract.
+
 The default permits two explicit review continuations across the round. Each
-grant is durable before inference. A prior grant without a terminal receipt,
+grant is durable before inference. An operator can explicitly extend the saved
+round's operational allowance. Inspect the additional allowance first:
+
+```bash
+python3 discovery.py resume-review --project /absolute/path/study --round ROUND_ID \
+  --additional-resumes 2
+```
+
+This command verifies the existing checkpoints and reports the effective budget
+without writing an extension or making an inference. To persist that allowance
+and continue the same pending review:
+
+```bash
+python3 discovery.py resume-review --project /absolute/path/study --round ROUND_ID \
+  --additional-resumes 2 --dsh-profile headless --timeout 900 --execute
+```
+
+The extension is saved before inference and remains available after an
+interruption. Future resumes use its remaining allowance without repeating
+`--additional-resumes`; supplying that option again grants further attempts.
+The extension receipt binds to the original protocol. The original policy,
+source hashes, accepted task contracts, numerical-trial history and spent
+authoring budgets remain intact. A checkpoint incompatibility consumes no
+extension and no resume attempt.
+
+A prior grant without a terminal receipt,
 changed evidence, new authoring, adoption or any execution evidence prevents
 automatic continuation. A numerical trial is never retried by this command.
 Source, context and earlier accepted findings must remain unchanged. The token
 budget or streaming transport may be adjusted for a pending request, but the
 model identity and declared reasoning effort remain fixed.
+
+Runtime inspection measures installed distributions and available common
+modules in the configured execution interpreter. Adding a distribution or
+making an optional module available can preserve a pending review, provided
+every previously measured package version remains unchanged, previously
+available modules remain available, and the interpreter and declared
+requirements retain their commitments. Changed measured versions fail the
+preflight. Older manifests that recorded only declared requirements are
+compared against that narrower observation; an empty requirement list is not
+evidence of an empty environment. The original preflight remains saved, and
+the resume receipt records the newly observed environment.
 
 This continuation format applies to newly checkpointed bounded reviews. It does
 not invent missing checkpoints for older locally modified runs. Preserve those

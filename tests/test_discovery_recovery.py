@@ -174,7 +174,8 @@ class TestDiscoveryRecovery(unittest.TestCase):
         lines = ["[model]", "base_url = " + json.dumps(url), 'name = "recovery-fixture"',
                  'api_key_env = "FDSH_TEST_KEY"', "max_parallel = 3"]
         lines += [f"{key} = {json.dumps(value)}" for key, value in values.items()]
-        lines += ["[research]", "image_derived_graphs = false"]
+        # These fixtures replay the earlier multi-candidate response contract.
+        lines += ["[research]", 'planning_mode = "legacy"', "image_derived_graphs = false"]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path
 

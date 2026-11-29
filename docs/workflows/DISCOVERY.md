@@ -108,10 +108,12 @@ The default is:
 ```toml
 [research]
 image_derived_graphs = true
+planning_mode = "single"  # one complete next experiment
 implementation_review = "bounded"  # "whole" retains the legacy three-call review
-max_design_revisions = 1  # 0 disables; maximum 2
-max_implementation_revisions = 1  # code repair after review; 0 disables; maximum 2
-max_implementation_compactions = 1  # source-size repair before review; 0 disables; maximum 2
+max_design_revisions = 2  # pre-execution amendments; 0 disables
+max_implementation_revisions = 1  # code repair after review; 0 disables
+max_implementation_compactions = 1  # source-size repair before review; 0 disables
+# max_runtime_seconds = 18000  # optional operator ceiling per numerical stage
 ```
 
 An advanced candidate with missing controls, or a candidate explicitly marked
@@ -120,13 +122,13 @@ candidates requiring new data, and unavailable inputs are not automatically
 retried. The runner nominates one candidate, assigns stable control IDs, and
 retains newly identified controls across the bounded stages.
 
-The reviser can add controls and clarify permitted implementation, hierarchy
-and replication fields. It cannot change the hypothesis ID, statement,
-falsifier, primary endpoint, baseline, decision rule, executable parameters,
-runtime or stopping rule. Existing control and required-data entries remain.
-If these commitments need to change, the reviser must abstain and explain the
-need for a new protocol. This is a scientific amendment, separate from schema
-repair.
+For a new draft, the reviser may correct the method, null/baseline, executable
+parameters and decision definition before any numerical execution. It retains
+the question, prediction, falsifier, declared inputs and their meaning. Every
+changed field and control disposition is recorded. After the protocol is frozen,
+implementation repair cannot change scientific commitments. Older saved rounds
+retain their original amendment contract; updating the harness does not rewrite
+their checkpoints. See [planning and sufficiency](PLANNING_RECOVERY.md).
 
 The subsequent reviewer sees the original critiques, amended candidate and
 every carried control. Each control needs an explicit assessment tied to named
@@ -256,19 +258,20 @@ stream = true
 timeout_s = 900
 stream_total_timeout_s = 3600
 max_tokens = 32768
-max_tokens_limit = 32768
+max_tokens_limit = 65536
 temperature = 0.2
 schema_retries = 2
 http_retries = 2
 
 [model.review]
-max_tokens = 16384
-# reasoning_effort = "low"  # explicit deployment-supported reasoning setting
+max_tokens = 65536
+# Omit reasoning_effort to retain the served model's default reasoning policy.
 
 [research]
 image_derived_graphs = true
+planning_mode = "single"
 implementation_review = "bounded"
-max_design_revisions = 1
+max_design_revisions = 2
 max_implementation_revisions = 1
 max_implementation_compactions = 1
 # data_contract = "data_contract.json"

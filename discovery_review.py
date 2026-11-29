@@ -11,9 +11,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 from pathlib import Path
+import re
 import time
 
 from discovery_budget import inspect_sources, read_review_sources
+from discovery_contracts import CONTRACT_VERSION, issues as contract_issues
 from discovery_evidence import physical_lines, validate_evidence
 
 
@@ -74,10 +76,13 @@ def save_exact(path, value):
 def validate_policy(policy):
     if not isinstance(policy, dict) or set(policy) != set(DEFAULT_POLICY) or policy.get("mode") != "bounded":
         raise ValueError("invalid frozen bounded-review policy")
-    for key, lower, upper in (("finding_batch_size", 1, 4), ("max_tasks", 6, 256),
-                              ("max_findings", 1, 256), ("max_resumes", 0, 2)):
-        if type(policy[key]) is not int or not lower <= policy[key] <= upper:
-            raise ValueError(f"{key} must be an integer from {lower} to {upper}")
+    if type(policy["finding_batch_size"]) is not int or not 1 <= policy["finding_batch_size"] <= 4:
+        raise ValueError("finding_batch_size must be an integer from 1 to 4")
+    # These are operator-selected resource allowances, not scientific limits.
+    # Keep finite defaults without inventing a universal maximum run length.
+    for key, lower in (("max_tasks", 6), ("max_findings", 1), ("max_resumes", 0)):
+        if type(policy[key]) is not int or policy[key] < lower:
+            raise ValueError(f"{key} must be an integer at least {lower}")
     return dict(policy)
 
 
@@ -115,6 +120,8 @@ def _validate_answer(output, task, sources, spec):
     # scientific relationship remains strict: a repair cannot erase a defect.
     if any(row["status"] != "satisfied" for row in output["checks"]) and not output["findings"]:
         raise ValueError("a defective or unresolved obligation must retain a concrete finding")
+    if output["more_findings"] and not output["findings"]:
+        raise ValueError("additional blockers require at least one concrete finding to repair")
 
 
 def _review_format(directory):
@@ -195,7 +202,7 @@ def _verify_trigger(client, name, receipt):
             raise ValueError("review split trigger transcript changed")
 
 
-def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=None):
+def _prepare(proposal_dir, spec, record, revision, previous_reviews, transcript_dir):
     policy = validate_policy(record["implementation_review_policy"])
     size = inspect_sources(proposal_dir, spec)
     sources = read_review_sources(size, proposal_dir)
@@ -212,13 +219,12 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
         for index in range(0, len(owned), policy["finding_batch_size"]):
             tasks.append(_task(role, f"findings_{index:03d}", ("code", "verifier"),
                                carried=owned[index:index + policy["finding_batch_size"]]))
-    directory = Path(client.transcript_dir).parent / f"implementation_tasks_{revision:02d}"
+    directory = Path(transcript_dir).parent / f"implementation_tasks_{revision:02d}"
     review_format = _review_format(directory)
     plan = {"format": review_format, "revision": revision, "policy": policy,
             "protocol_sha256": record["protocol_sha256"], "spec_sha256": digest(spec),
             "source_hashes": {key: row["sha256"] for key, row in sources.items()},
             "carried_sha256": digest(carried), "tasks": tasks}
-    save_exact(directory / "plan.json", plan)
     evidence = {"hypothesis": record["selected_hypothesis"], "spec": spec}
     for key in ("data_contract", "data_profile_summary"):
         if key in record:
@@ -244,7 +250,191 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
                    "source line exceeds 1500 characters, copy an exact contiguous segment from that line, "
                    "beginning and ending at complete token boundaries. The spec source is the numbered JSON "
                    "rendering supplied below. A line anchor locates evidence; it does not prove a judgment.\n")
-    accepted, failures, expanded = {}, {}, set()
+    return policy, sources, carried, tasks, directory, review_format, plan, evidence, common
+
+
+def _render(task, sources, spec, review_format, evidence, common):
+    available = _available_sources(task, sources, spec, review_format)
+    source_names = {key: spec.get(key, key) if key != "spec" else "frozen specification (JSON rendering)"
+                    for key in available}
+    def evidence_validator(value):
+        return validate_evidence(value, available,
+                                 require_line=review_format != LEGACY_REVIEW_FORMAT,
+                                 source_names=source_names)
+    rendered = (canonical({k: sources[k] for k in task["sources"]})
+                if review_format == LEGACY_REVIEW_FORMAT else _numbered_sources(available, spec))
+    prompt = (common + "\n# Assigned work\n" + canonical(task)
+              + "\n# Frozen evidence\n" + canonical(evidence)
+              + "\n# Complete named sources\n" + rendered)
+    return prompt, _schema(task, review_format), evidence_validator
+
+
+_CONTRACT_SUFFIX = ("\nAll minLength bounds count non-whitespace text; keep reasoning concise and "
+                    "reserve enough output for the complete JSON. Return every required field.\n")
+
+
+def _model_context(client, name, prompt, schema):
+    """The exact ModelClient binding, inspected without calling the endpoint."""
+    task = prompt + "\n# Exact response contract\n" + canonical(schema) + _CONTRACT_SUFFIX
+    identity = {key: client.config.get(key) for key in (
+        "base_url", "name", "temperature", "image_derived_graphs")}
+    if "reasoning_effort" in client.request_policy(name):
+        identity["reasoning_effort"] = client.request_policy(name)["reasoning_effort"]
+    binding = digest({"prompt": task, "images": [], "model": identity,
+                      "contract_version": CONTRACT_VERSION})
+    return task, binding
+
+
+def _frozen_contract(client, name, prompt, schema, maximum_findings):
+    """Replay an original request across the documented finding-allowance edit.
+
+    This is deliberately not fuzzy prompt matching. Only the presentation count
+    in the historical instruction and the corresponding findings-array maximum
+    may differ. Obligations, source bytes, scientific evidence, every other
+    schema field and the rest of the instructions must match exactly. The
+    original request remains the contract and its original digest is verified.
+    """
+    attempts = client.attempts(name)
+    if not attempts:
+        return prompt, schema, False
+    request = json.loads(attempts[0][1].read_text())
+    try:
+        text = request["request"]["messages"][1]["content"][0]["text"]
+        saved_prompt, schema_text = text.rsplit("\n# Exact response contract\n", 1)
+        saved_schema, end = json.JSONDecoder().raw_decode(schema_text)
+        if schema_text[end:] != _CONTRACT_SUFFIX:
+            raise ValueError("response contract suffix changed")
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(name + ": malformed saved review request") from exc
+    expected_task, _ = _model_context(client, name, prompt, schema)
+    if text == expected_task:
+        return prompt, schema, False
+    prefix = "Give at most three concrete blockers and set more_findings=true if more remain in this scope; "
+    # The operator's 3 -> 8 prompt edit must not throw away accepted peers.
+    # Its schema maximum may have been edited too, but no other shape change
+    # is presentation-only.
+    match = re.search(r"Give at most (three|eight|sixteen|[0-9]+) concrete blockers", saved_prompt)
+    word = match.group(1) if match else ""
+    count = {"three": 3, "eight": 8, "sixteen": 16}.get(word)
+    if count is None and word.isdigit():
+        count = int(word)
+    if (count is None or not 1 <= count <= maximum_findings
+            or saved_prompt != prompt.replace(prefix, prefix.replace("three", word), 1)):
+        raise ValueError(name + ": review instructions or frozen evidence changed; "
+                         "the saved task cannot be reused under a different scientific contract")
+    normalized = json.loads(canonical(saved_schema))
+    try:
+        count = normalized["properties"]["findings"]["maxItems"]
+        if type(count) is not int or not 1 <= count <= maximum_findings:
+            raise ValueError("invalid saved finding allowance")
+        normalized["properties"]["findings"]["maxItems"] = schema["properties"]["findings"]["maxItems"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(name + ": saved response contract changed") from exc
+    if canonical(normalized) != canonical(schema):
+        raise ValueError(name + ": saved response contract changed beyond its finding allowance")
+    return saved_prompt, saved_schema, True
+
+
+def _inspect_task(client, name, task, prompt, schema, evidence_validator, directory, sources, spec):
+    full_prompt, binding = _model_context(client, name, prompt, schema)
+    attempts = client.attempts(name)
+    for _, request_path in attempts:
+        client.verify_attempt(request_path, name, binding, full_prompt, None)
+    path = Path(client.transcript_dir) / (name + ".accepted.json")
+    if not path.exists():
+        return False
+    accepted = json.loads(path.read_text())
+    if accepted.get("context_sha256") != binding or accepted.get("contract_version") != CONTRACT_VERSION:
+        raise ValueError(name + ": accepted task context or response contract changed")
+    request_name = accepted.get("request")
+    if not isinstance(request_name, str) or Path(request_name).name != request_name:
+        raise ValueError(name + ": invalid accepted request path")
+    request_path = Path(client.transcript_dir) / request_name
+    if request_path not in [item[1] for item in attempts]:
+        raise ValueError(name + ": accepted task does not name one of its saved requests")
+    response_path = request_path.with_name(request_path.name.replace(".request.json", ".response.json"))
+    for kind, file in (("request", request_path), ("response", response_path)):
+        if file.is_symlink() or hashlib.sha256(file.read_bytes()).hexdigest() != accepted.get(kind + "_sha256"):
+            raise ValueError(name + ": accepted task " + kind + " receipt changed")
+    output = client.saved_answer(request_path)
+    if digest(output) != accepted.get("output_sha256") or contract_issues(output, schema):
+        raise ValueError(name + ": accepted output changed or violates its frozen contract")
+    evidence_validator(output)
+    if "evidence_sha256" in accepted:
+        evidence_path = request_path.with_name(request_path.name.replace(".request.json", ".evidence.json"))
+        if evidence_path.is_symlink() or hashlib.sha256(evidence_path.read_bytes()).hexdigest() != accepted["evidence_sha256"]:
+            raise ValueError(name + ": accepted source-evidence receipt changed")
+    _validate_answer(output, task, sources, spec)
+    output_path = directory / (name + ".json")
+    if output_path.exists() and json.loads(output_path.read_text()) != output:
+        raise ValueError(name + ": bounded review task checkpoint changed")
+    return True
+
+
+def inspect_checkpoints(client, proposal_dir, spec, record, *, revision=0, previous_reviews=None):
+    """Preflight every existing task before any resume grant or inference.
+
+    Missing and unaccepted tasks are resumable. Existing accepted tasks and
+    split receipts must retain their exact inputs, model identity, response
+    contract and source-grounded judgments. No receipt is written here.
+    """
+    (policy, sources, carried, tasks, directory, review_format, plan, evidence,
+     common) = _prepare(proposal_dir, spec, record, revision, previous_reviews, client.transcript_dir)
+    plan_path = directory / "plan.json"
+    if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
+        raise ValueError("bounded review plan checkpoint changed")
+    queue, seen, accepted, frozen = list(tasks), set(), [], []
+    while queue:
+        task = queue.pop(0)
+        name = f"{task['role']}_r{revision:02d}_{task['name']}"
+        if name in seen:
+            raise ValueError("duplicate bounded review task identity")
+        seen.add(name)
+        prompt, schema, validator = _render(task, sources, spec, review_format, evidence, common)
+        prompt, schema, reused = _frozen_contract(client, name, prompt, schema, policy["max_findings"])
+        if reused:
+            frozen.append(name)
+        if _inspect_task(client, name, task, prompt, schema, validator, directory, sources, spec):
+            accepted.append(name)
+        split_path = directory / (name + ".split.json")
+        if split_path.exists():
+            split = json.loads(split_path.read_text())
+            children = _split(task)
+            if not children or split.get("task_sha256") != digest(task) or split.get("children") != children:
+                raise ValueError("review task split checkpoint changed")
+            _verify_trigger(client, name, split.get("trigger", {}))
+            if split.get("cause") == "declared_more_findings":
+                request = Path(client.transcript_dir) / split["trigger"]["request"]
+                output = client.saved_answer(request)
+                if not output.get("more_findings") or digest(output) != split.get("output_sha256"):
+                    raise ValueError("split review parent findings changed")
+            elif split.get("cause") != "completed_length" or not _finished_at_length(client, name):
+                raise ValueError("review split has no completed length failure")
+            queue.extend(children)
+    prefix = tuple(role + f"_r{revision:02d}_" for role in ROLES)
+    for path in Path(client.transcript_dir).glob("*.request.json"):
+        if path.name.startswith(prefix):
+            name = path.name[:-len(".request.json")].split("-attempt-", 1)[0]
+            if name not in seen:
+                raise ValueError("saved review task is absent from its frozen plan: " + name)
+    return {"compatible": True, "format": review_format, "plan_sha256": digest(plan),
+            "accepted_tasks": sorted(accepted), "pending_tasks": sorted(seen - set(accepted)),
+            "replayed_original_allowance_tasks": sorted(frozen)}
+
+
+def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=None):
+    (policy, sources, carried, tasks, directory, review_format, plan, evidence,
+     common) = _prepare(proposal_dir, spec, record, revision, previous_reviews, client.transcript_dir)
+    try:
+        inspect_checkpoints(client, proposal_dir, spec, record, revision=revision, previous_reviews=previous_reviews)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise ReviewIncomplete("review checkpoint preflight failed before inference: " + str(exc), {
+            "complete": False, "accepted_tasks": [], "split_tasks": [],
+            "failed_tasks": {"checkpoint_preflight": str(exc)}, "queued_tasks": [],
+            "scheduled_tasks": 0}) from exc
+    save_exact(directory / "plan.json", plan)
+    previous_reviews = previous_reviews or []
+    accepted, failures, expanded, incomplete = {}, {}, set(), set()
     scheduled = set()
 
     def key(task):
@@ -254,18 +444,8 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
         name = key(task)
         split_path = directory / (name + ".split.json")
         children = _split(task)
-        available = _available_sources(task, sources, spec, review_format)
-        source_names = {key: spec.get(key, key) if key != "spec" else "frozen specification (JSON rendering)"
-                        for key in available}
-        def evidence_validator(value):
-            return validate_evidence(value, available,
-                                     require_line=review_format != LEGACY_REVIEW_FORMAT,
-                                     source_names=source_names)
-        rendered = (canonical({k: sources[k] for k in task["sources"]})
-                    if review_format == LEGACY_REVIEW_FORMAT else _numbered_sources(available, spec))
-        prompt = (common + "\n# Assigned work\n" + canonical(task)
-                  + "\n# Frozen evidence\n" + canonical(evidence)
-                  + "\n# Complete named sources\n" + rendered)
+        prompt, schema, evidence_validator = _render(task, sources, spec, review_format, evidence, common)
+        prompt, schema, _ = _frozen_contract(client, name, prompt, schema, policy["max_findings"])
         if split_path.exists():
             split = json.loads(split_path.read_text())
             if split.get("task_sha256") != digest(task) or split.get("children") != children:
@@ -274,7 +454,7 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
             if split.get("cause") == "declared_more_findings":
                 output = client.structured_call(name, prompt,
                     lambda value: _validate_answer(value, task, sources, spec),
-                    schema=_schema(task, review_format), evidence_validator=evidence_validator)
+                    schema=schema, evidence_validator=evidence_validator)
                 if not output["more_findings"] or digest(output) != split.get("output_sha256"):
                     raise ValueError("split review parent findings changed")
                 save_exact(directory / (name + ".json"), output)
@@ -285,7 +465,7 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
         try:
             output = client.structured_call(name, prompt,
                 lambda value: _validate_answer(value, task, sources, spec),
-                schema=_schema(task, review_format), evidence_validator=evidence_validator)
+                schema=schema, evidence_validator=evidence_validator)
         except Exception as exc:
             if children and getattr(exc, "finish_reason", None) == "length" and _finished_at_length(client, name):
                 save_exact(split_path, {"task_sha256": digest(task), "cause": "completed_length",
@@ -295,7 +475,12 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
         save_exact(directory / (name + ".json"), output)
         if output["more_findings"]:
             if not children:
-                raise ReviewIncomplete("one atomic review obligation still exceeds its finding budget; scope requires revision", {})
+                # A concrete defect already requires a rewrite. Enumerating
+                # every further defect in the same bad implementation is not
+                # a prerequisite to that rewrite. Preserve this disclosure;
+                # it may never approve execution, and the revised sources get
+                # a fresh full review plus all carried concrete findings.
+                return "revision_required", output, []
             save_exact(split_path, {"task_sha256": digest(task), "cause": "declared_more_findings", "children": children,
                                     "trigger": _trigger_receipt(client, name), "output_sha256": digest(output)})
             return "split", output, children
@@ -321,14 +506,19 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
                     if state == "split":
                         expanded.add(name)
                         queue.extend(children)
+                    elif state == "revision_required":
+                        incomplete.add(name)
                 except Exception as exc:
                     failures[name] = str(exc)
         # Do not start additional work after an ambiguous transport or contract
         # failure. The at-most-three active peers finish and retain checkpoints.
     progress = {"format": "fdsh-review-progress-v1", "plan_sha256": digest(plan),
-                "complete": not failures and not queue, "accepted_tasks": sorted(accepted),
+                "complete": not failures and not queue and not incomplete,
+                "actionable_revision": bool(incomplete) and not failures and not queue,
+                "accepted_tasks": sorted(accepted),
                 "split_tasks": sorted(expanded), "failed_tasks": failures,
-                "queued_tasks": [key(task) for task in queue], "scheduled_tasks": len(scheduled)}
+                "queued_tasks": [key(task) for task in queue], "scheduled_tasks": len(scheduled),
+                "additional_findings_tasks": sorted(incomplete)}
     save_exact(directory / f"progress-{time.time_ns()}.json", progress)
     if failures or queue:
         raise ReviewIncomplete("bounded implementation review incomplete; completed tasks are retained: "
@@ -370,8 +560,12 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
     verdict = "reject" if blockers["protocol_blockers"] else "revise" if any(blockers.values()) else "aligned"
     if len(carried) > policy["max_findings"]:
         raise ReviewIncomplete("review registry exceeded its frozen budget; all task findings retained, execution blocked", progress)
-    return {"verdict": verdict, **blockers, "reason": "All bounded review tasks completed; model review is not a scientific verdict.",
+    reason = ("Concrete blockers require revision; reviewers disclosed additional findings in named scopes. "
+              "Their findings and incomplete coverage are retained; revised sources must pass a fresh full review."
+              if incomplete else "All bounded review tasks completed; model review is not a scientific verdict.")
+    return {"verdict": verdict, **blockers, "reason": reason,
             "reviews": reviews, "reviewed_sources": plan["source_hashes"], "reviewed_spec_sha256": digest(spec),
             "revision": revision, "carried_findings": carried, "status": "model_review_not_trusted_verification",
             "review_mode": "bounded", "task_plan": f"implementation_tasks_{revision:02d}/plan.json",
-            "task_plan_sha256": digest(plan), "tasks_completed": len(accepted), "tasks_split": len(expanded)}
+            "task_plan_sha256": digest(plan), "tasks_completed": len(accepted), "tasks_split": len(expanded),
+            "review_complete": not incomplete, "additional_findings_tasks": sorted(incomplete)}

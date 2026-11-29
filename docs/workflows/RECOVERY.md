@@ -295,13 +295,15 @@ only that required controls were missing was insufficient feedback. Existing
 completed rounds can supply this information from their `adjudication.json`
 without rewriting them.
 
-New rounds may make one bounded design amendment followed by a fresh control
-review before freezing. The `[research].max_design_revisions` setting defaults
-to 1, accepts 0 to disable it, and is capped at 2. The value is frozen for that
+New rounds may make two design amendments by default, each followed by a fresh
+control review before freezing. `[research].max_design_revisions` accepts any
+nonnegative integer; 0 disables it. The declared allowance is frozen for that
 round. Each completed amendment/review pair costs two additional direct model
-calls; it does not repeat the three initial research roles. It is distinct from
-schema repair and does not change protected hypotheses, endpoints, decision
-rules, parameters or stopping rules. The normal scientific gates remain.
+calls; it does not repeat the initial research roles. A new draft may correct a
+null/baseline, method or executable parameter while retaining its question,
+prediction, falsifier and input contract. Changes are recorded before outcomes
+exist. Older checkpoints retain their original stricter amendment contract.
+See [the updated failure-recovery guide](SUSTAINABLE_DISCOVERY.md).
 
 Do not paste those four controls into the brief as mandatory operations for
 every future experiment. Use the
