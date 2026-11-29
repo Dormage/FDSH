@@ -6,7 +6,7 @@ This explicit check launches DSH with a small diagnostic task and verifies that
 it wrote the requested exact UTF-8 file in an empty temporary working directory.
 
 The check uses **one DSH session**, which may make several model/tool turns. It
-does not run the four research-planning calls or three implementation reviews,
+does not run the four research-planning calls or implementation-review tasks,
 and it makes no automatic retry. It shares the inference slots declared by the
 study's `discovery.toml`; keep that configuration and the installed DSH profile
 pointing to the same endpoint, as for normal discovery execution.

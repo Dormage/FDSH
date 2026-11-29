@@ -135,7 +135,8 @@ class TestLaunchRetry(unittest.TestCase):
         lines = ["[model]", "base_url = " + json.dumps(url), 'name = "launch-retry-fixture"',
                  'api_key_env = "FDSH_TEST_KEY"', "max_parallel = 3", "timeout_s = 10"]
         lines.extend(f"{key} = {json.dumps(value)}" for key, value in extra.items())
-        lines.extend(["[research]", "image_derived_graphs = false"])
+        lines.extend(["[research]", "image_derived_graphs = false",
+                      'implementation_review = "whole"'])  # legacy three-review endpoint fixture
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path
 

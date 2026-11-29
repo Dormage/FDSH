@@ -51,9 +51,18 @@ research hypothesis.
 
 An explicit data contract can profile actual edge fields, selected colony
 membership and width joins before planning. When code fails implementation
-review, one bounded repair can create a fresh proposal and three fresh reviews
+review, one bounded repair can create a fresh proposal and a complete new review
 without changing the frozen scientific specification. Contradictory input
 semantics and unmet eligibility requirements remain recorded stops.
+
+Implementation review now starts with six focused tasks, run in waves of up to
+three. Each task sees its complete named source files and explicit obligations;
+every carried finding keeps its identity and an accountable reviewer. Accepted
+tasks are checkpointed. A new `resume-review` command can continue an interrupted
+review without repeating planning or code authoring, within frozen budgets.
+Streaming supports long reasoning responses with separate idle and total
+deadlines. Neither truncation nor a transport failure counts as an accepted
+review, and the harness never falls back to disabling reasoning.
 
 Generated code and verifier files have an explicit **60,000 UTF-8 byte limit
 each**, checked before model review. Oversized output can receive one bounded
@@ -65,9 +74,11 @@ at the size check before its target implementation was reviewed or executed.
 
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
 - [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
+- [Streaming, bounded review and continuation](docs/workflows/BOUNDED_REVIEW.md)
 - [Check DSH launch and file writing](docs/workflows/DSH_PROBE.md)
 - [Inspect development data contracts](docs/workflows/DATA_CONTRACT.md)
 - [Review of the implementation-stage handoff](docs/research/IMPLEMENTATION_HANDOFF_REVIEW.md)
+- [Review of the streaming and reasoning handoff](docs/research/REVIEW_FAILURE_HANDOFF.md)
 - [Interpreting controls and the corrected example brief](docs/research/CONTROL_REVIEW.md)
 - [21-source fungal network corpus](docs/corpus/fungal_networks/README.md)
 - [Discovery questions and experiment programme](docs/research/README.md)

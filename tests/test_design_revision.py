@@ -108,6 +108,7 @@ class TestDesignRevision(unittest.TestCase):
             "[model]\nbase_url = " + json.dumps(url) + '\nname = "design-revision-fixture"\n'
             'api_key_env = "FDSH_TEST_KEY"\nmax_parallel = 3\ntimeout_s = 10\n'
             "schema_retries = 0\n[research]\nimage_derived_graphs = false\n"
+            'implementation_review = "whole"\n'  # retain this legacy three-review fixture
             + "max_design_revisions = " + str(budget).lower() + "\n")
         return path
 

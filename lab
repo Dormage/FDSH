@@ -2386,11 +2386,113 @@ def gate_claim(spec: dict, facts: dict, profile: dict, known: list,
         "novelty_local_query": local_query if local_checked else "",
         "novelty_local_hits": [row["id"] for row in local_hits[:TABLE_SHOWN]] if local_checked else [],
         "purpose": purpose,
+        "gate_remedies": proposal_gate_remedies(problems, purpose),
     }
     return problems, facts_out
 
 
 gate_claim.has_web = None  # set per proposal run by cmd_propose
+
+
+def proposal_gate_remedies(problems: list, purpose: str = "discovery", review: dict = None) -> list:
+    """Explain a rejected proposal without waiving its gate or changing its protocol.
+
+    Group repeated diagnostics, retain their indices, and keep optional model
+    advice visibly separate from the harness's fixed repair instructions.
+    """
+    grouped = {}
+    for index, problem in enumerate(problems):
+        if not isinstance(problem, str):
+            continue
+        if problem.startswith("gate/review:"):
+            key = "contribution_review"
+        elif problem.startswith("gate/novelty:") and "url and a quote" in problem:
+            key = "source_attribution"
+        elif problem.startswith("gate/novelty:") and ("no search tool" in problem or "no web tool" in problem):
+            key = "unavailable_search"
+        elif problem.startswith("gate/novelty:") and "already_tested" in problem:
+            key = "known_claim"
+        elif problem.startswith("gate/known:"):
+            key = "known_claim"
+        elif problem.startswith("gate/novelty:"):
+            key = "literature_record"
+        elif problem.startswith("gate/form:"):
+            key = "proposal_contract"
+        elif problem.startswith("gate/derivation:"):
+            key = "dependency_evidence"
+        else:
+            key = "implementation_or_inputs"
+        grouped.setdefault(key, []).append(index)
+    instructions = {
+        "source_attribution": (
+            "A claimed source still needs a location and attributable text when offline. "
+            "Use only sources actually present in the permitted corpus or evidence; do not "
+            "invent a URL or quote, or present a curator summary as a publisher quotation. "
+            "Leave optional web-search reports empty when no search ran, and use validated "
+            "local kc-* claims in [prior]. A required literature check must still be satisfied."),
+        "unavailable_search": (
+            "Remove claims that an unavailable web search ran. Use the registered local "
+            "corpus and its validated prior-claim IDs when that check satisfies the profile; "
+            "otherwise request the missing literature evidence or search capability. "
+            "Do not disable the requirement or claim worldwide novelty from no local match."),
+        "known_claim": (
+            "Identify what the cited result does not establish, or register an explicit "
+            "replication, control or measurement audit with a scientific purpose. This "
+            "requires review of the changed protocol; do not relabel an unchanged discovery "
+            "or discard the prior finding to pass the gate."),
+        "literature_record": (
+            "Correct the specific literature-record defect using evidence actually available. "
+            "Distinguish a local-corpus comparison from a performed web search and preserve "
+            "the cited result's scope. Missing evidence is a request for evidence, not no_match."),
+        "proposal_contract": (
+            "Correct the named schema or file-reference defect while preserving every frozen "
+            "scientific commitment. If repair would change the hypothesis, evidence scope, "
+            "falsifier, decision rule or stopping rule, submit a newly reviewed protocol instead."),
+        "dependency_evidence": (
+            "Use an existing passed, unretracted dependency that supports this derivation, "
+            "or remove the unsupported dependency through a new reviewed protocol. "
+            "Do not fabricate a passed result or reuse a retracted one."),
+        "implementation_or_inputs": (
+            "Inspect the saved proposal diagnostics and repair the identified implementation "
+            "or input problem without changing frozen science. Preserve this failed proposal; "
+            "an unavailable required observation or changed input definition needs a new protocol."),
+    }
+    validation_purpose = purpose in (
+        "replication", "negative_control", "measurement_validation", "measurement_audit")
+    verdict = (review or {}).get("verdict")
+    if validation_purpose:
+        contribution_instruction = (
+            "Explain the particular measurement or algorithm uncertainty this diagnostic "
+            "resolves and why its check is independent. An expected result or established "
+            "baseline alone does not make a necessary check trivial. Compare the recorded "
+            "critique with the existing purpose and design; do not promise a surprising "
+            "outcome or relabel the claim merely to obtain approval.")
+    elif verdict == "known":
+        contribution_instruction = instructions["known_claim"]
+    else:
+        contribution_instruction = (
+            "State which competing explanation or useful algorithmic capability the proposed "
+            "test distinguishes, relative to the recorded prior art. Identify the missing "
+            "design or evidence behind the critique. A changed endpoint, control, purpose or "
+            "data requirement needs a newly reviewed protocol; another favorable vote is not a remedy.")
+    if (review or {}).get("infrastructure_error"):
+        contribution_instruction = (
+            "The contribution critic did not complete. Inspect its saved transport or "
+            "authoring error before deciding on an explicit recovery. This is not a "
+            "scientific rejection and cannot be treated as approval.")
+    instructions["contribution_review"] = contribution_instruction
+    result = []
+    for key, indices in grouped.items():
+        item = {"gate": key, "problem_indices": indices, "purpose": purpose,
+                "instruction": instructions[key], "automatic_retry": False,
+                "protocol_change_requires_new_review": True}
+        if key == "contribution_review" and review:
+            item["reviewer_verdict"] = review.get("verdict")
+            item["reviewer_reason"] = review.get("reason", "")
+            if isinstance(review.get("next_step"), str) and review["next_step"].strip():
+                item["reviewer_next_step"] = review["next_step"].strip()[:800]
+        result.append(item)
+    return result
 
 
 def experiment_ids_on_disk() -> set:
@@ -2826,7 +2928,11 @@ or algorithm can be trusted even when the expected outcome is known. Do not
 require a surprising sign merely to approve a necessary diagnostic experiment.
 
 Reply with one JSON object and nothing else:
-{{"verdict": "contribution|known|trivial|unclear", "reason": "one sentence"}}
+{{"verdict": "contribution|known|trivial|unclear", "reason": "one concrete reason",
+  "next_step": "the smallest missing justification, evidence or newly reviewed design needed; empty when contribution"}}
+For a rejection, name the actual missing information or discriminating test.
+Do not demand an unexpected outcome from a useful diagnostic. A suggested next
+step does not authorize changing the frozen claim or running rejected code.
 """
 
 
@@ -2843,8 +2949,11 @@ def parse_review(text: str) -> dict:
             continue
         verdict = str(obj.get("verdict") or "").strip().lower()
         if verdict in REVIEW_VERDICTS:
-            return {"verdict": verdict, "reason": str(obj.get("reason") or "")[:400],
-                    "parsed": True}
+            result = {"verdict": verdict, "reason": str(obj.get("reason") or "")[:400],
+                      "parsed": True}
+            if isinstance(obj.get("next_step"), str):
+                result["next_step"] = obj["next_step"].strip()[:800]
+            return result
     return {"verdict": "unclear", "reason": "the critic did not answer with a verdict",
             "parsed": False}
 
@@ -3066,12 +3175,15 @@ def refused_brief(limit: int = 8) -> str:
             spec = {}
         statement = str((spec.get("claim") or {}).get("statement") or "").strip()
         why = (fin.get("problems") or ["?"])[0]
-        rows.append((pid, statement, why))
+        remedies = fin.get("gate_remedies") or []
+        remedy = remedies[0].get("instruction", "") if remedies else ""
+        rows.append((pid, statement, why, remedy))
     if not rows:
         return "(nothing has been refused yet)"
     out = []
-    for pid, statement, why in rows[-limit:]:
-        out.append(f"- {pid}: {statement[:400]}\n  refused: {why[:400]}")
+    for pid, statement, why, remedy in rows[-limit:]:
+        out.append(f"- {pid}: {statement[:400]}\n  refused: {why[:400]}"
+                   + (f"\n  remedy (requires review; not permission to run): {remedy[:800]}" if remedy else ""))
     return "\n".join(out)
 
 
@@ -3340,8 +3452,12 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         if review["verdict"] != "contribution":
             status = "rejected_at_gate"
             problems.append(f"gate/review: {review['verdict']}. {review['reason']}. "
-                            f"A claim this reader would have written down before the "
-                            f"data is not worth a run")
+                            "Inspect the recorded purpose and gate remedy before a new proposal; "
+                            "this review does not authorize execution.")
+
+    gate_remedies = proposal_gate_remedies(problems, gate_facts.get("purpose", "discovery"), review)
+    if gate_facts:
+        gate_facts["gate_remedies"] = gate_remedies
 
     append({
         "event": "proposal_finished",
@@ -3353,6 +3469,7 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         "duration_s": round(duration, 1),
         "files": hashes,
         "problems": problems,
+        "gate_remedies": gate_remedies,
         "gates": gate_facts,
         "review": review,
         "l0_intact": before == after,
@@ -3392,6 +3509,7 @@ def _run_proposal(problem: str, exposure: str, sample_rows: int,
         print(f"  review: {prop_dir.relative_to(ROOT)}")
         print(f"  next: ./lab adopt {pid} --name <slug>")
     return {"proposal": pid, "status": status, "problems": problems,
+            "gate_remedies": gate_remedies,
             "gates": gate_facts, "hashes": hashes, "duration": round(duration, 1),
             "agent_exit": rc}
 

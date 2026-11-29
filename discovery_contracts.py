@@ -148,6 +148,8 @@ def issues(value, schema, path=""):
     if isinstance(value, str):
         if len(value.strip()) < schema.get("minLength", 0):
             error(f"must be a nonempty string (at least {schema['minLength']} characters)")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            error(f"must contain at most {schema['maxLength']} characters")
         if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
             error(f"must match {schema['pattern']}")
     if type(value) in (int, float):
@@ -211,59 +213,130 @@ def issues(value, schema, path=""):
 
 
 def changed_valid_fields(before, after, schema, path="", invalid=None):
-    """A repair may fill holes; it cannot silently rewrite a valid scientific field.
+    """Preserve valid commitments while repairing the schema's actual holes.
 
-    Identified records are compared by ID, allowing the adjudicator to append
-    omitted candidates without altering its existing decisions. Invalid budgets
-    can change, while valid thresholds, falsifiers and supplied controls stay fixed.
+    Arrays declaring ``x-id-field`` are identity collections, even when another
+    row lacks an ID or the array itself has no error. Original indices are used
+    only for diagnostics and for locating the original invalid fields. They
+    never determine which identified record a repaired row replaces.
+
+    Compatible duplicates can collapse; conflicting valid values cannot be
+    resolved by picking one duplicate. Records with an invalid/missing ID must
+    retain any valid non-ID fields when a new identity is assigned. An invalid
+    non-record slot can be replaced or removed, but cannot justify additional
+    generated hypotheses beyond the number of such slots.
     """
     invalid = issues(before, schema, path) if invalid is None else invalid
-    invalid_paths = {row["path"] for row in invalid}
-    changed = []
-    def walk(old, new, contract, at):
+    invalid_paths = frozenset(row["path"] for row in invalid)
+
+    def identified(old, new, contract, at, extra_invalid):
+        id_field = contract["x-id-field"]
+        item_contract = contract.get("items", {})
+        id_contract = item_contract.get("properties", {}).get(id_field, {})
+        required_ids = contract.get("x-required-ids")
+
+        def partition(rows):
+            groups, unbound = {}, []
+            for index, item in enumerate(rows):
+                value = item.get(id_field) if isinstance(item, dict) else None
+                if (isinstance(value, str) and not issues(value, id_contract)
+                        and (required_ids is None or value in required_ids)):
+                    groups.setdefault(value, []).append((index, item))
+                else:
+                    unbound.append((index, item))
+            return groups, unbound
+
+        old_groups, old_unbound = partition(old)
+        new_groups, new_unbound = partition(new)
+        changed = []
+        for identity, rows in old_groups.items():
+            replacements = new_groups.get(identity, [])
+            for index, item in rows:
+                old_path = _pointer(at, index)
+                if not replacements:
+                    changed.append(_pointer(old_path, id_field))
+                else:
+                    # Do not silently select the last duplicate on either side.
+                    # Every retained valid value must agree with every copy.
+                    for _, replacement in replacements:
+                        changed.extend(walk(item, replacement, item_contract,
+                                            old_path, extra_invalid))
+
+        added_ids = new_groups.keys() - old_groups.keys()
+        if required_ids is None and len(added_ids) > len(old_unbound):
+            # A generated identity collection has no externally supplied missing
+            # members. Repairing one malformed slot may add one identity only.
+            changed.append(_pointer(at, id_field))
+
+        candidates = list(new_unbound)
+        candidates.extend(row for identity in added_ids for row in new_groups[identity])
+        obligations, compatible = [], []
+        for index, item in old_unbound:
+            if not isinstance(item, dict):
+                continue
+            old_path = _pointer(at, index)
+            # Membership-only errors may be reported at the array, not the ID.
+            # Relax precisely that invalid ID, never its valid sibling fields.
+            item_invalid = extra_invalid | {_pointer(old_path, id_field)}
+            if not walk(item, {}, item_contract, old_path, item_invalid):
+                continue  # Nothing valid is lost by removing this malformed row.
+            obligations.append(old_path)
+            compatible.append([candidate for candidate, (_, replacement) in enumerate(candidates)
+                               if not walk(item, replacement, item_contract, old_path, item_invalid)])
+
+        # Match malformed-ID records without using their array positions. Each
+        # new record may discharge only one old record's non-ID commitments.
+        # This also handles two records where greedy first-match would fail.
+        assignments = {}
+        def assign(obligation, seen):
+            for candidate in compatible[obligation]:
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                previous = assignments.get(candidate)
+                if previous is None or assign(previous, seen):
+                    assignments[candidate] = obligation
+                    return True
+            return False
+        for obligation, old_path in enumerate(obligations):
+            if not assign(obligation, set()):
+                changed.append(old_path)
+        return changed
+
+    def walk(old, new, contract, at, extra_invalid=frozenset()):
         here = at or "/"
-        below = any(p == here or p.startswith(at + "/") for p in invalid_paths)
-        if not below:
-            if old != new or type(old) is not type(new):
-                changed.append(here)
-            return
+        errors = invalid_paths | extra_invalid
+        changed = []
         if isinstance(old, dict) and isinstance(new, dict):
             for key in new.keys() - old.keys():
                 child = _pointer(at, key)
-                if here not in invalid_paths and not any(p == child or p.startswith(child + "/") for p in invalid_paths):
+                if here not in errors and not any(p == child or p.startswith(child + "/") for p in errors):
                     changed.append(child)
             for key, item in old.items():
                 child = _pointer(at, key)
                 if key not in new:
-                    if child not in invalid_paths:
+                    if child not in errors:
                         changed.append(child)
                 else:
-                    walk(item, new[key], contract.get("properties", {}).get(key, {}), child)
+                    changed.extend(walk(item, new[key], contract.get("properties", {}).get(key, {}),
+                                        child, extra_invalid))
         elif isinstance(old, list) and isinstance(new, list):
-            if len(new) > len(old) and here not in invalid_paths:
-                changed.append(here + "/length")
-            id_field = contract.get("x-id-field")
-            if id_field and all(isinstance(x, dict) and isinstance(x.get(id_field), str) for x in old + new):
-                new_by_id = {x[id_field]: x for x in new}
-                old_ids = [x[id_field] for x in old]
-                id_contract = contract.get("items", {}).get("properties", {}).get(id_field, {})
-                if ("x-required-ids" not in contract and len(set(old_ids)) == len(old_ids)
-                        and len(old) <= contract.get("maxItems", len(old))
-                        and all(not issues(value, id_contract) for value in old_ids)
-                        and set(new_by_id) != set(old_ids)):
-                    changed.append(here + "/" + id_field)
+            if contract.get("x-id-field"):
+                changed.extend(identified(old, new, contract, at, extra_invalid))
+            elif here not in errors:
+                if len(new) > len(old):
+                    changed.append(here + "/length")
                 for index, item in enumerate(old):
-                    if item[id_field] not in new_by_id:
-                        changed.append(_pointer(at, index) + "/" + id_field)
-                    else:
-                        walk(item, new_by_id[item[id_field]], contract.get("items", {}), _pointer(at, index))
-            elif here not in invalid_paths:
-                for index, item in enumerate(old):
+                    child = _pointer(at, index)
                     if index >= len(new):
-                        changed.append(_pointer(at, index))
+                        changed.append(child)
                     else:
-                        walk(item, new[index], contract.get("items", {}), _pointer(at, index))
-        # Invalid scalar/type/container may be replaced. Sibling fields above
-        # remain frozen, including a valid decision rule in the same hypothesis.
-    walk(before, after, schema, path)
-    return changed
+                        changed.extend(walk(item, new[index], contract.get("items", {}), child, extra_invalid))
+        elif not any(p == here or p.startswith(at + "/") for p in errors):
+            if old != new or type(old) is not type(new):
+                changed.append(here)
+        # Invalid scalar/type/container may be replaced. Valid sibling fields
+        # remain frozen, including a decision rule in the same hypothesis.
+        return changed
+
+    return sorted(set(walk(before, after, schema, path)))
