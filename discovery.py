@@ -87,6 +87,15 @@ class ContractError(ValueError):
     pass
 
 
+class ProtectedDesignFieldError(ContractError):
+    """Typed, leaf-scoped error: a design revision altered frozen science."""
+
+    def __init__(self, issues):
+        self.issues = issues
+        super().__init__("design revision changed protected protocol fields: "
+                         + ", ".join(row["path"].split("/")[-1] for row in issues))
+
+
 class RepairableContractError(ContractError):
     """Only a completed, non-refusal model answer may enter schema repair."""
 
@@ -2457,6 +2466,45 @@ def _design_control_rows(document, key, controls, hypothesis, *, min_text=20):
     return rows
 
 
+def frozen_design_fields(original, *, draft=False, mutable_availability=False):
+    """Fields whose exact existing values survive a pre-execution amendment."""
+    if draft:
+        protected = {"id", "statement", "prediction", "falsifier", "nearest_prior_ids",
+                     "purpose", "data_scope", "available_now", "uses_images",
+                     "input_requirements"}
+        if mutable_availability:
+            protected.discard("available_now")
+        return protected
+    return set(original) - DESIGN_MUTABLE_FIELDS
+
+
+def design_revision_contract(original, *, draft=False, mutable_availability=False):
+    """Give the author an explicit, value-level edit contract."""
+    protected = frozen_design_fields(
+        original, draft=draft, mutable_availability=mutable_availability)
+    return {
+        "immutable_fields_copy_exactly": {
+            name: original[name] for name in sorted(protected) if name in original},
+        "editable_fields": sorted(set(original) - protected),
+        "rule": ("Copy every immutable JSON value exactly. Edit only allowed fields. "
+                 "If a required control cannot be resolved without changing the "
+                 "falsifier, prediction or another immutable commitment, abstain "
+                 "and request a new protocol rather than weakening the hypothesis."),
+    }
+
+
+def frozen_revision_schema(schema, original, *, draft=False, mutable_availability=False):
+    """Bind immutable fields for new tasks only; old checkpoints keep old schemas."""
+    from copy import deepcopy
+    schema = deepcopy(schema)
+    properties = schema["properties"]["hypotheses"]["items"]["properties"]
+    for name in frozen_design_fields(
+            original, draft=draft, mutable_availability=mutable_availability):
+        if name in original and name in properties:
+            properties[name]["enum"] = [deepcopy(original[name])]
+    return schema
+
+
 def validate_design_revision(document, original, source_ids, controls, *, draft=False, runtime_limit=7200,
                              mutable_availability=False):
     hypotheses = validate_hypotheses(document, source_ids, runtime_limit=runtime_limit,
@@ -2470,17 +2518,23 @@ def validate_design_revision(document, original, source_ids, controls, *, draft=
         raise ContractError("invalid control disposition in design revision")
     if not hypotheses:
         return []
-    protected = ({"id", "statement", "prediction", "falsifier", "nearest_prior_ids", "purpose",
-                  "data_scope", "available_now", "uses_images", "input_requirements"} if draft else
+    protected = (frozen_design_fields(original, draft=True,
+                                      mutable_availability=mutable_availability) if draft else
                  (set(original) | set(revised)) - DESIGN_MUTABLE_FIELDS)
-    if draft and mutable_availability:
-        protected.discard("available_now")
-    for key in protected:
-        if key not in original and key not in revised:
+    invalid = []
+    for name in sorted(protected):
+        if name not in original and name not in revised:
             continue
-        if (key not in original or key not in revised
-                or canonical(original[key]) != canonical(revised[key])):
-            raise ContractError(f"design revision changed protected protocol field: {key}; start a new round")
+        if (name not in original or name not in revised
+                or canonical(original[name]) != canonical(revised[name])):
+            if name not in original or name not in revised:
+                raise ContractError(f"design revision added or removed protected protocol field: {name}")
+            invalid.append({
+                "path": "/hypotheses/0/" + name.replace("~", "~0").replace("/", "~1"),
+                "message": ("Protected scientific commitment. Restore the exact original "
+                            "value, not a revised interpretation: " + canonical(original[name]))})
+    if invalid:
+        raise ProtectedDesignFieldError(invalid)
     for key in (() if draft else DESIGN_APPEND_ONLY_FIELDS):
         if not set(original.get(key, [])) <= set(revised.get(key, [])):
             raise ContractError(f"design revision removed an existing {key} commitment")
@@ -2573,13 +2627,38 @@ def revise_design(client, destination, config, context, outputs, hypotheses, adj
                     "carried_controls": controls, "prior_design_revisions": revisions,
                     "fatal_risk_ids": [f"{role}:{i}" for role in ("skeptic", "measurement_auditor")
                                        for i, _ in enumerate(outputs[role].get("fatal_risks", []))]}
+        revision_role = "protocol_reviser_" + stage
         revision_schema = role_schema("protocol_reviser", source_ids=source_ids, controls=controls,
                                       target=current, runtime_limit=runtime_limit)
         if modern:
             revision_schema = single_protocol_schema(revision_schema)
         revision_prompt = context + "\n# Design revision evidence\n" + canonical(evidence) + "\n# Your task\n" + reviser_prompt
+        # Dispatch an already-used stage with its ORIGINAL prompt/schema variant.
+        # Fresh stages use the stronger field contract. Checking a marker is
+        # only a version choice: structured_task verifies the saved request hash
+        # and frozen context before accepting any prior work.
+        revision_attempts = client.attempts(revision_role) if modern else []
+        new_field_contract = not revision_attempts
+        if revision_attempts:
+            request_path = revision_attempts[0][1]
+            if request_path.is_symlink():
+                raise CheckpointError("saved protocol reviser request is a symlink")
+            saved_request = read_json(request_path)
+            try:
+                first_prompt = saved_request["request"]["messages"][1]["content"][0]["text"]
+            except (KeyError, TypeError, IndexError) as exc:
+                raise CheckpointError("saved protocol reviser request has no text prompt") from exc
+            new_field_contract = "\n# Machine-enforced design edit boundary\n" in first_prompt
+        if modern and new_field_contract:
+            revision_schema = frozen_revision_schema(
+                revision_schema, current, draft=True, mutable_availability=revision_options["mutable_availability"])
+            revision_prompt += ("\n# Machine-enforced design edit boundary\n"
+                                + canonical(design_revision_contract(
+                                    current, draft=True, mutable_availability=revision_options["mutable_availability"]))
+                                + "\nYou MUST copy immutable fields exactly. If a necessary repair "
+                                  "changes the falsifier or prediction, abstain instead.\n")
         if modern:
-            revision = structured_task(client, "protocol_reviser_" + stage, revision_prompt,
+            revision = structured_task(client, revision_role, revision_prompt,
                 lambda doc: validate_design_revision(doc, current, source_ids, controls, **revision_options),
                 schema=revision_schema)
         else:

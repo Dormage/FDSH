@@ -1,0 +1,25 @@
+name: Python regression tests
+
+on:
+  push:
+    branches: [main, "fix/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install scientific test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pillow numpy scipy networkx
+      - name: Run unit and integration tests
+        run: python -m unittest discover -s tests -v
