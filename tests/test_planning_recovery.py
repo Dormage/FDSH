@@ -163,6 +163,28 @@ class TestPlanningRecovery(unittest.TestCase):
             self.propose(client)
         self.assertEqual(client.seen, {"proposer": 1})
 
+    def test_interrupted_proposer_schema_repair_fills_only_missing_decision(self):
+        partial = deepcopy(self.proposal)
+        decision = partial["hypotheses"][0].pop("decision")
+        client = ScriptedClient(self.directory / "calls", {
+            "proposer": None, "proposer__repair_000000_000001": {
+                "repairs": {"/hypotheses/0/decision": decision}}})
+        client.config["schema_retries"] = 1
+        client.answers["proposer"] = lambda request: deepcopy(partial) if client.seen["proposer"] == 1 else "length"
+        prompt = "Frozen dataset, question and environment.\n# Your task\n" + single_protocol_prompt(discovery.PROPOSER)
+        with self.assertRaises(discovery.IncompleteResponseError):
+            client.structured_call("proposer", prompt, self.validate, schema=single_protocol_schema(self.schema))
+        before = {name: (self.directory / "calls" / name).read_bytes() for name in (
+            "proposer.request.json", "proposer.response.json", "proposer-attempt-002.request.json",
+            "proposer-attempt-002.response.json")}
+        self.assertEqual(self.propose(client), self.proposal)
+        self.assertEqual(client.seen, {"proposer": 2, "proposer__repair_000000_000001": 1})
+        self.assertFalse((self.directory / "planning_tasks/proposer.plan.json").exists())
+        for name, raw in before.items():
+            self.assertEqual((self.directory / "calls" / name).read_bytes(), raw)
+        self.assertEqual(self.propose(client), self.proposal)
+        self.assertEqual(sum(client.seen.values()), 3)
+
     def test_timeout_does_not_start_recovery_and_cannot_be_automatically_replayed(self):
         client = ScriptedClient(self.directory / "calls", {"proposer": TimeoutError("still computing")})
         with self.assertRaises(discovery.ContractError):

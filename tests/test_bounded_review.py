@@ -210,7 +210,7 @@ class TestBoundedReview(unittest.TestCase):
                 state = Endpoint(hook)
                 with recovery.scripted_endpoint(state) as url:
                     with self.assertRaises(bounded.ReviewIncomplete) as caught:
-                        self.review(self.client(url), self.previous(1))
+                        self.review(self.client(url, task_continuation_limit=0), self.previous(1))
                 self.assertFalse(caught.exception.progress["complete"])
                 self.assertTrue(caught.exception.progress["failed_tasks"])
 
@@ -277,14 +277,14 @@ class TestBoundedReview(unittest.TestCase):
         self.assertEqual(len(caught.exception.progress["queued_tasks"]), 3)
         self.assertEqual(list(self.round_dir.glob("implementation_tasks_00/*.split.json")), [])
 
-    def test_atomic_length_failure_stops_instead_of_retrying_forever(self):
+    def test_explicit_zero_continuation_allowance_pauses_after_atomic_length(self):
         def hook(task, sources, ordinal, reply):
             if task["name"].startswith("inputs"):
                 reply["finish_reason"] = "length"
         state = Endpoint(hook)
         with recovery.scripted_endpoint(state) as url:
             with self.assertRaises(bounded.ReviewIncomplete) as caught:
-                self.review(self.client(url))
+                self.review(self.client(url, task_continuation_limit=0))
         self.assertEqual(len(state.requests), 8)
         self.assertEqual(len(caught.exception.progress["split_tasks"]), 1)
         self.assertEqual(len(caught.exception.progress["failed_tasks"]), 2)

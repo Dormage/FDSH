@@ -63,7 +63,8 @@ class TestBoundedExecution(unittest.TestCase):
         text = path.read_text().replace('implementation_review = "whole"',
                                         'implementation_review = "bounded"')
         text = text.replace("[research]", "schema_retries = 0\nhttp_retries = 0\n[research]")
-        path.write_text(text + "max_implementation_revisions = 1\n", encoding="utf-8")
+        path.write_text(text + "max_implementation_revisions = 1\n"
+                        "task_continuation_limit = 1\n", encoding="utf-8")
         return path
 
     def start(self, config):
@@ -81,8 +82,15 @@ class TestBoundedExecution(unittest.TestCase):
         return [json.loads(line) for line in self.author_log.read_text().splitlines()]
 
     def pending_failure(self, config):
-        with self.assertRaisesRegex(discovery.ContractError, "bounded implementation review incomplete"):
-            self.start(config)
+        # Deliberately pause this historical recovery fixture after its first
+        # terminal leaf response. Production defaults continue automatically.
+        current = config.read_text()
+        config.write_text(current.replace("task_continuation_limit = 1", "task_continuation_limit = 0"))
+        try:
+            with self.assertRaisesRegex(discovery.ContractError, "bounded implementation review incomplete"):
+                self.start(config)
+        finally:
+            config.write_text(current)
         destination = self.round_dir()
         self.assertTrue((destination / "implementation_pending_00.json").is_file())
         self.assertFalse((destination / "implementation_review.json").exists())

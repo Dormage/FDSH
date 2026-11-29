@@ -3,11 +3,13 @@
 Every task reads the frozen protocol and explicitly named complete source files.
 The workload is divided by a fixed checklist and by stable carried-finding IDs;
 old review prose is not repeatedly copied into every request. A completed length
-failure can split a checklist into its constituent obligations. Incomplete
-transport is never retried here. Successful peers remain durable checkpoints.
+failure can split a checklist into its constituent obligations. Atomic leaves
+continue through durable requests, retaining source evidence and prior valid
+judgments. Incomplete transport is never retried here. Successful peers remain
+durable checkpoints.
 """
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 import hashlib
 import json
 from pathlib import Path
@@ -15,8 +17,9 @@ import re
 import time
 
 from discovery_budget import inspect_sources, read_review_sources
-from discovery_contracts import CONTRACT_VERSION, issues as contract_issues
+from discovery_contracts import CONTRACT_VERSION
 from discovery_evidence import physical_lines, validate_evidence
+from discovery_tasks import inspect_structured_task, structured_task, task_pool
 
 
 ROLES = ("implementation_reviewer", "algorithm_reviewer", "verification_reviewer")
@@ -336,39 +339,14 @@ def _frozen_contract(client, name, prompt, schema, maximum_findings):
 
 
 def _inspect_task(client, name, task, prompt, schema, evidence_validator, directory, sources, spec):
-    full_prompt, binding = _model_context(client, name, prompt, schema)
-    attempts = client.attempts(name)
-    for _, request_path in attempts:
-        client.verify_attempt(request_path, name, binding, full_prompt, None)
-    path = Path(client.transcript_dir) / (name + ".accepted.json")
-    if not path.exists():
-        return False
-    accepted = json.loads(path.read_text())
-    if accepted.get("context_sha256") != binding or accepted.get("contract_version") != CONTRACT_VERSION:
-        raise ValueError(name + ": accepted task context or response contract changed")
-    request_name = accepted.get("request")
-    if not isinstance(request_name, str) or Path(request_name).name != request_name:
-        raise ValueError(name + ": invalid accepted request path")
-    request_path = Path(client.transcript_dir) / request_name
-    if request_path not in [item[1] for item in attempts]:
-        raise ValueError(name + ": accepted task does not name one of its saved requests")
-    response_path = request_path.with_name(request_path.name.replace(".request.json", ".response.json"))
-    for kind, file in (("request", request_path), ("response", response_path)):
-        if file.is_symlink() or hashlib.sha256(file.read_bytes()).hexdigest() != accepted.get(kind + "_sha256"):
-            raise ValueError(name + ": accepted task " + kind + " receipt changed")
-    output = client.saved_answer(request_path)
-    if digest(output) != accepted.get("output_sha256") or contract_issues(output, schema):
-        raise ValueError(name + ": accepted output changed or violates its frozen contract")
-    evidence_validator(output)
-    if "evidence_sha256" in accepted:
-        evidence_path = request_path.with_name(request_path.name.replace(".request.json", ".evidence.json"))
-        if evidence_path.is_symlink() or hashlib.sha256(evidence_path.read_bytes()).hexdigest() != accepted["evidence_sha256"]:
-            raise ValueError(name + ": accepted source-evidence receipt changed")
-    _validate_answer(output, task, sources, spec)
+    report = inspect_structured_task(client, name, prompt,
+        lambda value: _validate_answer(value, task, sources, spec), schema=schema,
+        evidence_validator=evidence_validator)
     output_path = directory / (name + ".json")
-    if output_path.exists() and json.loads(output_path.read_text()) != output:
-        raise ValueError(name + ": bounded review task checkpoint changed")
-    return True
+    if output_path.exists():
+        if not report["complete"] or json.loads(output_path.read_text()) != report["output"]:
+            raise ValueError(name + ": bounded review task checkpoint changed")
+    return report
 
 
 def inspect_checkpoints(client, proposal_dir, spec, record, *, revision=0, previous_reviews=None):
@@ -384,6 +362,7 @@ def inspect_checkpoints(client, proposal_dir, spec, record, *, revision=0, previ
     if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
         raise ValueError("bounded review plan checkpoint changed")
     queue, seen, accepted, frozen = list(tasks), set(), [], []
+    verified_roles = set()
     while queue:
         task = queue.pop(0)
         name = f"{task['role']}_r{revision:02d}_{task['name']}"
@@ -394,7 +373,10 @@ def inspect_checkpoints(client, proposal_dir, spec, record, *, revision=0, previ
         prompt, schema, reused = _frozen_contract(client, name, prompt, schema, policy["max_findings"])
         if reused:
             frozen.append(name)
-        if _inspect_task(client, name, task, prompt, schema, validator, directory, sources, spec):
+        inspected = _inspect_task(client, name, task, prompt, schema, validator, directory, sources, spec)
+        verified_roles.add(name)
+        verified_roles.update(inspected["related_roles"])
+        if inspected["complete"]:
             accepted.append(name)
         split_path = directory / (name + ".split.json")
         if split_path.exists():
@@ -404,9 +386,12 @@ def inspect_checkpoints(client, proposal_dir, spec, record, *, revision=0, previ
                 raise ValueError("review task split checkpoint changed")
             _verify_trigger(client, name, split.get("trigger", {}))
             if split.get("cause") == "declared_more_findings":
-                request = Path(client.transcript_dir) / split["trigger"]["request"]
-                output = client.saved_answer(request)
-                if not output.get("more_findings") or digest(output) != split.get("output_sha256"):
+                # A citation-repair continuation can complete the parent.
+                # Its inspected chain binds the effective output; the original
+                # trigger response may legitimately have ended at length.
+                output = inspected.get("output", {})
+                if (not inspected["complete"] or not output.get("more_findings")
+                        or digest(output) != split.get("output_sha256")):
                     raise ValueError("split review parent findings changed")
             elif split.get("cause") != "completed_length" or not _finished_at_length(client, name):
                 raise ValueError("review split has no completed length failure")
@@ -415,7 +400,7 @@ def inspect_checkpoints(client, proposal_dir, spec, record, *, revision=0, previ
     for path in Path(client.transcript_dir).glob("*.request.json"):
         if path.name.startswith(prefix):
             name = path.name[:-len(".request.json")].split("-attempt-", 1)[0]
-            if name not in seen:
+            if name not in verified_roles:
                 raise ValueError("saved review task is absent from its frozen plan: " + name)
     return {"compatible": True, "format": review_format, "plan_sha256": digest(plan),
             "accepted_tasks": sorted(accepted), "pending_tasks": sorted(seen - set(accepted)),
@@ -452,7 +437,7 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
                 raise ValueError("review task split checkpoint changed")
             _verify_trigger(client, name, split.get("trigger", {}))
             if split.get("cause") == "declared_more_findings":
-                output = client.structured_call(name, prompt,
+                output = structured_task(client, name, prompt,
                     lambda value: _validate_answer(value, task, sources, spec),
                     schema=schema, evidence_validator=evidence_validator)
                 if not output["more_findings"] or digest(output) != split.get("output_sha256"):
@@ -462,16 +447,37 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
             if split.get("cause") != "completed_length" or not _finished_at_length(client, name):
                 raise ValueError("review split has no completed length failure")
             return "split", None, children
+        # A crash can occur after a completed length response but before the
+        # split receipt. Preflight has verified this request and response; do
+        # not spend another inference repeating the failed parent scope.
+        attempts = client.attempts(name)
+        last_kind = json.loads(attempts[-1][1].read_text()).get("kind") if attempts else None
+        if children and last_kind != "schema_repair" and _finished_at_length(client, name):
+            save_exact(split_path, {"task_sha256": digest(task), "cause": "completed_length",
+                                    "children": children, "trigger": _trigger_receipt(client, name)})
+            return "split", None, children
         try:
-            output = client.structured_call(name, prompt,
-                lambda value: _validate_answer(value, task, sources, spec),
-                schema=schema, evidence_validator=evidence_validator)
+            continuing_repair = children and last_kind == "schema_repair" and _finished_at_length(client, name)
+            operation = (client.structured_call if children and not continuing_repair else
+                         lambda *args, **kwargs: structured_task(client, *args, **kwargs))
+            output = operation(name, prompt, lambda value: _validate_answer(value, task, sources, spec),
+                               schema=schema, evidence_validator=evidence_validator)
         except Exception as exc:
             if children and getattr(exc, "finish_reason", None) == "length" and _finished_at_length(client, name):
-                save_exact(split_path, {"task_sha256": digest(task), "cause": "completed_length",
-                                        "children": children, "trigger": _trigger_receipt(client, name)})
-                return "split", None, children
-            raise
+                attempts = client.attempts(name)
+                last_kind = json.loads(attempts[-1][1].read_text()).get("kind")
+                if last_kind == "schema_repair":
+                    # Repair commitments cannot be discarded by a fresh split.
+                    # Continue the same response with those fields protected.
+                    output = structured_task(client, name, prompt,
+                        lambda value: _validate_answer(value, task, sources, spec),
+                        schema=schema, evidence_validator=evidence_validator)
+                else:
+                    save_exact(split_path, {"task_sha256": digest(task), "cause": "completed_length",
+                                            "children": children, "trigger": _trigger_receipt(client, name)})
+                    return "split", None, children
+            else:
+                raise
         save_exact(directory / (name + ".json"), output)
         if output["more_findings"]:
             if not children:
@@ -493,7 +499,7 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
             queue = wave + queue
             failures["task_budget"] = "frozen review-task budget exhausted; no unreviewed scope was accepted"
             break
-        with ThreadPoolExecutor(max_workers=client.config["max_parallel"]) as executor:
+        with task_pool(client) as executor:
             futures = {executor.submit(perform, task): task for task in wave}
             scheduled.update(key(task) for task in wave)
             for future in as_completed(futures):

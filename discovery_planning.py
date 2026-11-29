@@ -6,13 +6,13 @@ length completion can instead create smaller, separately checkpointed jobs.
 Their merge is deterministic and goes through the original scientific validator.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
 
 from discovery_contracts import issues
+from discovery_tasks import structured_task, task_pool
 
 
 PLANNING_FORMAT = "fdsh-planning-v2"
@@ -224,6 +224,12 @@ def _with_length_recovery(client, role, prompt, validator, schema, recover):
         _verify_length_request(client, role, prompt, schema, receipt["trigger"])
         return recover(directory)
     terminal = _completion(client, role)
+    if terminal:
+        request = json.loads((Path(client.transcript_dir) / terminal["request"]).read_text())
+        if terminal["finish_reason"] == "length" and request.get("kind") == "schema_repair":
+            # A completed partial answer owns its valid fields. Repair the
+            # missing/invalid fields across requests instead of proposing again.
+            return structured_task(client, role, prompt, validator, schema=schema)
     # On explicit resume, do not repeat the already completed oversized task.
     if not terminal or terminal["finish_reason"] != "length":
         try:
@@ -232,6 +238,10 @@ def _with_length_recovery(client, role, prompt, validator, schema, recover):
             if getattr(exc, "finish_reason", None) != "length":
                 raise
             terminal = _completion(client, role)
+            if terminal:
+                request = json.loads((Path(client.transcript_dir) / terminal["request"]).read_text())
+                if request.get("kind") == "schema_repair":
+                    return structured_task(client, role, prompt, validator, schema=schema)
     if not terminal or terminal["finish_reason"] != "length":
         raise PlanningIncomplete(role + ": cannot prove a completed length failure")
     _verify_length_request(client, role, prompt, schema, terminal)
@@ -280,7 +290,7 @@ def propose_one(client, context, prompt, schema, validator):
                           {"name": "controls", "fields": remaining}]}
         _save_exact(directory / "proposer.plan.json", plan)
         claim_schema = _partial_hypothesis_schema(schema, first, abstain=True)
-        claim = client.structured_call("proposer_claim", context + "\n# Your task\n" + SUFFICIENCY_POLICY
+        claim = structured_task(client, "proposer_claim", context + "\n# Your task\n" + SUFFICIENCY_POLICY
             + "\nThe full proposal ended at its output limit. Supply only ONE core claim and the fields "
               "requested here. Do not design every control or write code in this work item. "
               "Use hypotheses=[] with an honest abstain_reason if no claim is viable.",
@@ -295,7 +305,7 @@ def propose_one(client, context, prompt, schema, validator):
                 continue
             partial = _partial_hypothesis_schema(schema, fields, abstain=False)
             draft = deepcopy(hypothesis)
-            answer = client.structured_call("proposer_" + name, context + "\n# Your task\n"
+            answer = structured_task(client, "proposer_" + name, context + "\n# Your task\n"
                 + SUFFICIENCY_POLICY + "\nComplete only the requested " + name + " fields for this ONE claim. "
                   "Earlier fields are fixed commitments; do not replace them or invent results. "
                   "Give a concrete minimal executable procedure, not an expanded research program.\n"
@@ -315,8 +325,15 @@ def propose_one(client, context, prompt, schema, validator):
     return _with_length_recovery(client, "proposer", prompt, validator, schema, recover)
 
 
-def adjudicate(client, context, prompt, outputs, hypotheses, schema, validator):
+def adjudicate(client, context, prompt, outputs, hypotheses, schema, validator, *, strategy="legacy"):
     """Recover a long adjudication by reviewing risks separately from the choice."""
+    if strategy == "obligations":
+        from discovery_decision import adjudicate_obligations
+        result = adjudicate_obligations(client, context, outputs, hypotheses)
+        validator(result)
+        return result
+    if strategy != "legacy":
+        raise ValueError("unknown adjudication strategy")
     full_prompt = context + "\n# Role outputs\n" + canonical(outputs) + "\n# Your task\n" + prompt
     full_prompt += "\n" + SUFFICIENCY_POLICY
 
@@ -340,7 +357,7 @@ def adjudicate(client, context, prompt, outputs, hypotheses, schema, validator):
                 "properties": {"risk_responses": {"type": "array", "items": response,
                     "x-id-field": "risk_id", "x-required-ids": ids, "minItems": len(ids), "maxItems": len(ids)}}}
             label = hypothesis["id"].lower() + "_" + str(risks.index(batch[0])).zfill(3)
-            result = client.structured_call("adjudicator_risks_" + label,
+            result = structured_task(client, "adjudicator_risks_" + label,
                 context + "\n# Your task\n" + SUFFICIENCY_POLICY
                 + "\nAddress ONLY these original fatal-risk IDs for this hypothesis. "
                   "State the concrete design or scope that handles each, or which actual observation is missing. "
@@ -351,10 +368,10 @@ def adjudicate(client, context, prompt, outputs, hypotheses, schema, validator):
 
         checked = {hypothesis["id"]: [] for hypothesis in hypotheses}
         # ModelClient's own semaphore remains the global limit across all roles.
-        with ThreadPoolExecutor(max_workers=client.config["max_parallel"]) as pool:
+        with task_pool(client) as pool:
             for hid, rows in pool.map(risk_check, tasks):
                 checked[hid].extend(rows)
-        candidates = []
+        candidates, decision_audits = [], {}
         for hypothesis in hypotheses:
             candidate_schema = deepcopy(schema["properties"]["candidates"]["items"])
             candidate_schema["properties"]["hypothesis_id"]["enum"] = [hypothesis["id"]]
@@ -362,15 +379,24 @@ def adjudicate(client, context, prompt, outputs, hypotheses, schema, validator):
             candidate_schema["required"] = [field for field in candidate_schema["required"]
                                              if field != "risk_responses"]
             candidate_schema["additionalProperties"] = False
-            candidate = client.structured_call("adjudicator_decision_" + hypothesis["id"].lower(),
-                context + "\n# Your task\n" + SUFFICIENCY_POLICY
+            decision_prompt = (context + "\n# Your task\n" + SUFFICIENCY_POLICY
                 + "\nMake one sufficiency decision for this candidate. Risk assessments below are already "
                   "recorded; do not repeat them. Name only concrete unresolved defects in missing_controls. "
                   "A risk requiring an unavailable observation cannot be advanced.\n"
                 + canonical({"hypothesis": hypothesis, "risk_responses": checked[hypothesis["id"]],
                              "skeptic_controls": outputs["skeptic"].get("required_controls", []),
-                             "measurement": outputs["measurement_auditor"]}),
-                lambda value: _validate_shape(value, candidate_schema), schema=candidate_schema)
+                             "measurement": outputs["measurement_auditor"]}))
+
+            def recover_decision(_directory):
+                from discovery_decision import assess_candidate
+                reduced = assess_candidate(client, context, outputs, hypothesis,
+                    role="adjudicator_decision", risk_responses=checked[hypothesis["id"]])
+                decision_audits[hypothesis["id"]] = reduced["audit"]
+                return {key: value for key, value in reduced["candidate"].items() if key != "risk_responses"}
+
+            candidate = _with_length_recovery(client, "adjudicator_decision_" + hypothesis["id"].lower(),
+                decision_prompt, lambda value: _validate_shape(value, candidate_schema),
+                candidate_schema, recover_decision)
             candidate["risk_responses"] = checked[hypothesis["id"]]
             # Preserve the response even when its advance label contradicts a
             # recorded blocker. The shared round gates account for every risk,
@@ -383,6 +409,8 @@ def adjudicate(client, context, prompt, outputs, hypotheses, schema, validator):
         selected = next((row["hypothesis_id"] for row in candidates if row["decision"] == "advance"), None)
         result = {"candidates": candidates, "next_experiment": selected,
                   "stop_reason": "" if selected else "No candidate is executable; see its recorded concrete blockers."}
+        if decision_audits:
+            result["obligation_audits"] = decision_audits
         _validate_shape(result, schema)
         validator(result)
         _save_exact(directory / "adjudicator.merged.json", result)

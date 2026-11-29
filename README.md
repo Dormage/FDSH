@@ -43,8 +43,19 @@ DSH tasks are sent through stdin with bounded prompt excerpts; complete permitte
 inputs remain available to its tools. Large datasets do not need to fit in a
 command-line argument. See the recovery guide for the `E2BIG` migration.
 
-New rounds plan one complete next experiment. A completed output-length failure
-can split planning into smaller checkpointed tasks without disabling reasoning.
+New rounds plan one complete next experiment. Scientific sufficiency is assessed
+one obligation at a time, with up to three calls in parallel; code combines the
+assessments without a final all-purpose model vote. Correctable protocol defects
+route to amendment, while a missing-data block must identify an actual absent
+observation required by the declared claim. Optional improvements stay visible
+without becoming new execution requirements.
+
+Completed output-length failures split or continue through durable requests
+without disabling reasoning. Atomic tasks and interrupted schema repairs can
+continue too. The default imposes no continuation-request count ceiling; an
+operator may set `research.task_continuation_limit` to pause and resume work.
+Saved valid fields remain fixed, and unfinished reasoning is labelled as
+unverified scratch. Ambiguous transport failures are never automatically replayed.
 The actual selected Python environment is inventoried; an empty requirements
 list no longer implies that numerical or image-processing libraries are absent.
 
@@ -84,6 +95,11 @@ path that preserves the review's decisions and findings. New stages receive
 numbered source lines; existing review checkpoints retain their original
 prompts and can recover safely identifiable quotation-formatting drift.
 
+`resume-interpretation` inspects a saved execution and postmortem task without
+writes or inference. Adding `--execute` continues only interpretation, retaining
+the numerical verdict, artifacts and attempt history. A model failure after a
+calculation therefore does not require another numerical trial.
+
 Generated code and verifier files have an explicit **60,000 UTF-8 byte limit
 each**, checked before model review. Oversized output can receive one bounded
 compaction pass with its full previous source and unresolved findings; it cannot
@@ -93,6 +109,7 @@ also provides a narrow, evidence-checked recovery for an older round that stoppe
 at the size check before its target implementation was reviewed or executed.
 
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
+- [Scalable decisions and recovery of the nested Q5 failure](docs/workflows/SCALABLE_DECISIONS.md)
 - [Update and recover the November 29 failures](docs/workflows/SUSTAINABLE_DISCOVERY.md)
 - [Small planning tasks and pre-execution amendments](docs/workflows/PLANNING_RECOVERY.md)
 - [Submit, inspect and cancel numerical jobs](docs/workflows/LOCAL_JOBS.md)

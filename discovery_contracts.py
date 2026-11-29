@@ -197,6 +197,13 @@ def issues(value, schema, path=""):
                     for key, child in (item.items() if isinstance(item, dict) else enumerate(item)):
                         toml(child, _pointer(at, key))
             toml(value, path)
+        if schema.get("x-obligation-assessment") is True:
+            # New obligation schemas opt in explicitly. Existing role schemas
+            # and their saved request bindings remain byte-for-byte unchanged.
+            # Contradictory labels and dependent fields are repaired together;
+            # never force the model to invent absent data to preserve a label.
+            from discovery_obligations import assessment_issues
+            errors.extend(assessment_issues(value, path))
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0):
             error(f"needs at least {schema['minItems']} items")

@@ -74,6 +74,7 @@ class TestPlanningIntegration(unittest.TestCase):
                 'api_key_env = "FDSH_TEST_KEY"\nmax_parallel = 3\ntimeout_s = 10\n'
                 'schema_retries = 0\n[research]\nimage_derived_graphs = false\n'
                 'implementation_review = "whole"\n'  # Numerical fixture uses original three reviewers.
+                'decision_strategy = "legacy"\n'  # Preserve the v2 adjudicator fixture; new obligation tests are separate.
                 + "planning_mode = " + json.dumps(planning_mode) + "\n"
                 + "max_design_revisions = " + str(revisions) + "\n")
         if runtime_limit is not None:

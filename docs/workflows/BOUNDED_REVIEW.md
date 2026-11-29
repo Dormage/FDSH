@@ -28,6 +28,7 @@ max_tokens = 65536
 
 [research]
 implementation_review = "bounded"
+# task_continuation_limit = 8  # optional pause; omit for unlimited continuation requests per work item
 max_design_revisions = 1
 max_implementation_revisions = 1
 max_implementation_compactions = 1
@@ -105,7 +106,19 @@ prevents that scope from being treated as complete. A multi-obligation task can
 split into its fixed individual obligations; a carried-finding batch can split
 into individual IDs. A received terminal `length` response can trigger the
 same finite split. Its content is never accepted as a completed answer. An
-atomic task that still cannot complete stops the review.
+atomic task that exhausts its generation budget now continues through durable
+requests for that same obligation; reaching the final split no longer creates
+an unrecoverable model-output failure. The source files and evidence checks
+remain binding throughout the continuation.
+
+There is no default count ceiling on these continuation requests. The optional
+`research.task_continuation_limit` is a per-work-item, per-invocation allowance
+for new continuation calls. Exhausting it pauses work with completed tasks
+retained. It is separate from the frozen review task/finding policy and the
+explicit `resume-review` grants below. The latest unfinished reasoning/content
+contributes only a bounded, labelled unverified working note; it cannot establish
+a finding or overwrite an earlier valid answer. The full response stays in the
+transcript. See [durable task continuation](SCALABLE_DECISIONS.md#what-survives-a-long-response).
 
 A complete atomic answer that discloses additional blockers is different from
 an incomplete model response. Its concrete findings now produce an actionable
@@ -131,9 +144,12 @@ Exceeding a frozen allowance blocks execution with the task outputs
 retained; it never discards inconvenient findings.
 
 Up to three tasks run in each wave. After a transport or contract failure, no
-new wave starts; the active peers finish and save their results. This preserves
-useful work without launching more tasks while a timed-out server may still be
-busy. One role's blocker cannot be outvoted by the other roles.
+new wave starts; completed peer replies remain saved. A normal continuation
+allowance pause lets already-sent peers finish and checkpoint. Local cancellation
+prevents further requests and may interrupt open streams; waiting for HTTP
+headers can still take the configured timeout. A cancelled or timed-out client
+does not establish remote endpoint idleness. One role's blocker cannot be
+outvoted by the other roles.
 
 ## Checkpoints and continuation
 
@@ -144,7 +160,7 @@ budgets, frozen inputs and ledger.
 Each stage also retains:
 
 - `implementation_tasks_<revision>/plan.json`: exact task census and policy.
-- Individual accepted task responses and any finite split receipts.
+- Individual accepted task responses, split receipts and durable continuation chains.
 - `progress-*.json`: completed, split, failed and queued work items.
 - The normal `calls/*.request.json`, response and acceptance receipts.
 
@@ -231,6 +247,20 @@ not invent missing checkpoints for older locally modified runs. Preserve those
 rounds and the uncommitted patch before updating; do not use `lab init --force`
 as a recovery step. The separate `recover-implementation` command retains its
 narrow legacy size-failure scope.
+
+If review and numerical execution already finished, recover only interpretation
+instead:
+
+```bash
+python3 discovery.py resume-interpretation --project /absolute/path/study --round ROUND_ID
+python3 discovery.py resume-interpretation --project /absolute/path/study --round ROUND_ID --execute
+```
+
+The first command is read-only. The second verifies the recorded numerical
+verdict, sealed protocol, artifacts and model transcripts before continuing
+postmortem inference. It never repeats code authoring or a numerical attempt.
+An ambiguous model request remains ineligible for automatic replay. See the
+[interpretation recovery contract](SCALABLE_DECISIONS.md#resume-interpretation-after-numerical-execution).
 
 ### Source quotation failures
 
