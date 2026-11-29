@@ -712,6 +712,11 @@ class TestDiscoveryContracts(unittest.TestCase):
                         cfg = config(project, url, require_graphs=False)
                         with cfg.open("a") as handle:
                             handle.write("max_implementation_revisions = 0\n")
+                            if case == "error":
+                                # This fixture truncates forever. Pause locally
+                                # so we can inspect the no-adoption invariant;
+                                # finite continuation chains have their own tests.
+                                handle.write("task_continuation_limit = 0\n")
                         args = (project, cfg, project / "l0/papers/fungal_networks",
                                 "Which material allocation efficiency comparisons survive a numeric reconstruction audit?",
                                 project / "development_brief.md")

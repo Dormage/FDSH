@@ -101,7 +101,7 @@ class TestOverflowAndPreflight(unittest.TestCase):
                 reply["finish_reason"] = "length"
         state = fixtures.Endpoint(hook)
         with fixtures.recovery.scripted_endpoint(state) as url:
-            client = self.client(url)
+            client = self.client(url, task_continuation_limit=0)
             with self.assertRaises(bounded.ReviewIncomplete):
                 self.review(client)
             receipt = self.round_dir / "calls/verification_reviewer_r00_inference.accepted.json"
@@ -109,7 +109,7 @@ class TestOverflowAndPreflight(unittest.TestCase):
             data["context_sha256"] = "0" * 64
             receipt.write_text(json.dumps(data))
             before, before_calls = self.snapshots(), len(state.requests)
-            with self.assertRaisesRegex(ValueError, "context or response contract changed"):
+            with self.assertRaisesRegex(ValueError, "accepted task output/contract changed"):
                 self.inspect(client)
             self.assertEqual(self.snapshots(), before)
             self.assertEqual(len(state.requests), before_calls)
