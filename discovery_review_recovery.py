@@ -298,12 +298,13 @@ def _load_pending_review(project, destination, check_binding):
     policy = validate_policy(record.get("implementation_review_policy"))
     revision_limit = record.get("max_implementation_revisions", 0)
     compaction_limit = record.get("max_implementation_compactions", 0)
-    if (type(revision_limit) is not int or not 0 <= revision_limit <= 2
-            or type(compaction_limit) is not int or not 0 <= compaction_limit <= 2):
+    if (type(revision_limit) is not int or revision_limit < 0
+            or type(compaction_limit) is not int or compaction_limit < 0):
         raise ValueError("invalid frozen implementation revision or compaction budget")
-    names = sorted(destination.glob("implementation_pending_*.json"))
-    if not names or any(not re.fullmatch(r"implementation_pending_[0-9]{2}\.json", p.name) for p in names):
+    names = list(destination.glob("implementation_pending_*.json"))
+    if not names or any(not re.fullmatch(r"implementation_pending_[0-9]{2,}\.json", p.name) for p in names):
         raise ValueError("no unambiguous bounded-review checkpoint exists")
+    names.sort(key=lambda path: int(path.stem.removeprefix("implementation_pending_")))
     pending_file = names[-1]
     pending = reader.obj(pending_file)
     revision = pending.get("revision")

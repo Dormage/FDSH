@@ -26,14 +26,15 @@ def obj(properties, required=None, **extra):
             "required": list(properties) if required is None else required, **extra}
 
 
-def role_schema(role, source_ids=(), hypotheses=(), packet=None, controls=(), target=None):
+def role_schema(role, source_ids=(), hypotheses=(), packet=None, controls=(), target=None,
+                runtime_limit=7200):
     if role in ("protocol_reviser", "control_adjudicator"):
         ids = [control["id"] for control in controls]
         fields = sorted(set(target or {}) | {
             "negative_controls", "robustness_checks", "algorithm_outline", "computational_budget",
             "confounders", "required_data", "unit_of_analysis", "replication_plan"})
         if role == "protocol_reviser":
-            schema = role_schema("proposer", source_ids=source_ids)
+            schema = role_schema("proposer", source_ids=source_ids, runtime_limit=runtime_limit)
             if target and "input_requirements" in target:
                 item = schema["properties"]["hypotheses"]["items"]
                 item["properties"]["input_requirements"] = {
@@ -74,7 +75,8 @@ def role_schema(role, source_ids=(), hypotheses=(), packet=None, controls=(), ta
             "data_scope": text(enum=["synthetic_only", "development_data", "prospective_data"]),
             "algorithm_outline": text(20), "computational_budget": text(10),
             "execution_parameters": obj({"seed": {"type": "integer"}, "runtime_seconds": {
-                "type": "integer", "minimum": 1, "maximum": 7200}}, **{"x-toml": True}),
+                "type": "integer", "minimum": 1,
+                **({"maximum": runtime_limit} if runtime_limit is not None else {})}}, **{"x-toml": True}),
             "decision": obj({"metric": text(), "operator": text(enum=["gt", "ge", "lt", "le"]),
                              "threshold": {"type": "number"}}, additionalProperties=False),
         })

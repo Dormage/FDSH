@@ -43,9 +43,15 @@ DSH tasks are sent through stdin with bounded prompt excerpts; complete permitte
 inputs remain available to its tools. Large datasets do not need to fit in a
 command-line argument. See the recovery guide for the `E2BIG` migration.
 
-Candidate-specific missing controls can enter one bounded design revision and
-a fresh control review before the protocol is frozen. Original proposals and
-critiques remain available, and unresolved controls still stop execution. A
+New rounds plan one complete next experiment. A completed output-length failure
+can split planning into smaller checkpointed tasks without disabling reasoning.
+The actual selected Python environment is inventoried; an empty requirements
+list no longer implies that numerical or image-processing libraries are absent.
+
+Candidate-specific missing controls can enter two design amendments by default,
+with a fresh control review before the protocol is frozen. A mistaken null,
+baseline or parameter can be corrected at this draft stage, with the changes
+recorded. Original proposals and critiques remain available. A
 separate DSH diagnostic can check launch and file writing without approving a
 research hypothesis.
 
@@ -58,11 +64,20 @@ semantics and unmet eligibility requirements remain recorded stops.
 Implementation review now starts with six focused tasks, run in waves of up to
 three. Each task sees its complete named source files and explicit obligations;
 every carried finding keeps its identity and an accountable reviewer. Accepted
-tasks are checkpointed. A new `resume-review` command can continue an interrupted
-review without repeating planning or code authoring, within frozen budgets.
+tasks are checkpointed. `resume-review` checks all saved task contracts before
+inference and can continue without repeating planning or code authoring. Its
+operational allowance can be explicitly extended without changing the protocol.
+An atomic reviewer reporting additional defects now requests implementation
+revision; it does not abort for honestly disclosing an incomplete review.
 Streaming supports long reasoning responses with separate idle and total
 deadlines. Neither truncation nor a transport failure counts as an accepted
 review, and the harness never falls back to disabling reasoning.
+
+Long numerical jobs have `lab submit`, `lab status` and `lab cancel`, live logs,
+process-group cleanup and a shared lock preventing overlapping project runs.
+`discovery.py status` reports planning and numerical progress without acquiring
+the running round's lock or making model calls. Numerical deadlines are separate
+from HTTP timeouts; fresh protocols have no built-in two-hour ceiling.
 
 Source citations now have precise mismatch diagnostics and a bounded repair
 path that preserves the review's decisions and findings. New stages receive
@@ -78,6 +93,9 @@ also provides a narrow, evidence-checked recovery for an older round that stoppe
 at the size check before its target implementation was reviewed or executed.
 
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
+- [Update and recover the November 29 failures](docs/workflows/SUSTAINABLE_DISCOVERY.md)
+- [Small planning tasks and pre-execution amendments](docs/workflows/PLANNING_RECOVERY.md)
+- [Submit, inspect and cancel numerical jobs](docs/workflows/LOCAL_JOBS.md)
 - [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
 - [Streaming, bounded review and continuation](docs/workflows/BOUNDED_REVIEW.md)
 - [Source citations, diagnostics and review repair](docs/workflows/REVIEW_EVIDENCE.md)

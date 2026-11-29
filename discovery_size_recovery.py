@@ -214,7 +214,7 @@ def _load_legacy_size_failure(project, destination, record, check_binding):
             or record.get("status") != "candidate_not_tested" or record.get("blocking_reasons")):
         raise ValueError("recovery requires the original unblocked frozen round")
     limit = record.get("max_implementation_revisions", 0)
-    if type(limit) is not int or not 0 <= limit <= 2:
+    if type(limit) is not int or limit < 0:
         raise ValueError("invalid frozen implementation revision budget")
     reader = _Reader(project)
     if reader.obj(destination / "round.json") != record:

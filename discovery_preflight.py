@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tomllib
 
+from discovery_runtime import RuntimeInspectionError, inspect_runtime
+
 
 ROOT = Path(__file__).resolve().parent
 
@@ -41,41 +43,10 @@ def _lab(project, *arguments):
 
 
 def _runtime(project, document):
-    configured = document.get("execution") or {}
-    requested = configured.get("python", sys.executable)
-    packages = configured.get("packages", [])
-    if not isinstance(requested, str) or not requested.strip():
-        raise PreflightError("[execution].python must name an existing Python executable")
-    if not isinstance(packages, list) or any(not isinstance(name, str) for name in packages):
-        raise PreflightError("[execution].packages must be a list of distribution names")
-    path = Path(requested).expanduser()
-    if path.is_absolute():
-        executable = str(path)
-    elif os.sep in requested:
-        executable = str((project / path).absolute())
-    else:
-        executable = shutil.which(requested) or requested
-    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
-        raise PreflightError(f"execution interpreter does not exist or is not executable: {requested}")
-    probe = '''import importlib.metadata, json, platform
-versions, missing = {}, []
-for name in json.loads(__import__("sys").argv[1]):
     try:
-        versions[name] = importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
-        missing.append(name)
-print(json.dumps({"python_version": platform.python_version(),
-                  "packages": versions, "missing_packages": missing}))
-'''
-    try:
-        result = subprocess.run([executable, "-c", probe, json.dumps(packages)],
-                                capture_output=True, text=True, timeout=15)
-        info = json.loads(result.stdout) if result.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
-        raise PreflightError(f"cannot inspect execution interpreter {requested}: {exc}") from exc
-    if not isinstance(info, dict):
-        raise PreflightError(f"cannot inspect execution interpreter {requested}")
-    return {"python": executable, "declared_packages": list(dict.fromkeys(packages)), **info}
+        return inspect_runtime(project, document.get("execution"))
+    except RuntimeInspectionError as exc:
+        raise PreflightError(str(exc)) from exc
 
 
 def _claims(project, document, lock):
@@ -232,4 +203,13 @@ def check(project, config, packet_path=None, execute=False):
             "project": str(project), "checks": checks, "warnings": warnings,
             "execution": runtime, "dsh": dsh, "claims": claims,
             "packet": packet, "hardlinked_l0_files": len(linked),
+            "capabilities": {
+                "planning_model": "structured text and supplied images; no direct shell tools",
+                "implementation_agent": {"command": dsh, "available": dsh is not None},
+                "numerical_executor": {"available": runtime is not None,
+                    "interpreter": runtime.get("python") if runtime else None,
+                    "runs_generated_code": True,
+                    "reads_registered_local_files": True},
+                "package_inventory": "measured in the numerical interpreter; declared_packages are requirements, not an allowlist",
+                "long_jobs": "lab submit/status/cancel; registered per-script runtime is independent of model HTTP timeout"},
             "scope": "offline setup checks; no endpoint request or scientific verdict"}

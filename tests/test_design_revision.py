@@ -108,6 +108,7 @@ class TestDesignRevision(unittest.TestCase):
             "[model]\nbase_url = " + json.dumps(url) + '\nname = "design-revision-fixture"\n'
             'api_key_env = "FDSH_TEST_KEY"\nmax_parallel = 3\ntimeout_s = 10\n'
             "schema_retries = 0\n[research]\nimage_derived_graphs = false\n"
+            'planning_mode = "legacy"\n'  # Preserve the original draft-amendment contract.
             'implementation_review = "whole"\n'  # retain this legacy three-review fixture
             + "max_design_revisions = " + str(budget).lower() + "\n")
         return path
@@ -364,9 +365,9 @@ class TestDesignRevision(unittest.TestCase):
         self.assertNotEqual(first, second)
 
     def test_budget_bounds_are_explicit_and_boolean_is_not_an_integer_budget(self):
-        for budget in (0, 1, 2):
+        for budget in (0, 1, 2, 3):
             self.assertEqual(discovery.model_config(self.config("http://127.0.0.1:1/v1", budget))["max_design_revisions"], budget)
-        for budget in (-1, 3, True):
+        for budget in (-1, True):
             with self.subTest(budget=budget), self.assertRaises(discovery.ContractError):
                 discovery.model_config(self.config("http://127.0.0.1:1/v1", budget))
 

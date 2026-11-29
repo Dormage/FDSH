@@ -65,6 +65,14 @@ import time
 import tomllib
 from pathlib import Path
 
+# runpy callers can invoke the spine from another project directory. Resolve
+# harness helpers next to this file, never from an experiment's working folder.
+_HARNESS_SOURCE = str(Path(__file__).resolve().parent)
+if _HARNESS_SOURCE not in sys.path:
+    sys.path.insert(0, _HARNESS_SOURCE)
+import lab_jobs
+from discovery_runtime import inspect_runtime, RuntimeInspectionError
+
 ROOT = Path(__file__).resolve().parent
 LAB = ROOT / ".lab"
 LEDGER = LAB / "ledger.jsonl"
@@ -252,6 +260,7 @@ def die(msg: str) -> None:
 
 
 _LOCK_DEPTH = 0
+_LOCK_FD = None
 
 
 @contextlib.contextmanager
@@ -264,7 +273,7 @@ def project_lock():
     The lock is advisory, per machine, and released when the process dies, so the
     failure mode is a clear refusal rather than a silent double run.
     """
-    global _LOCK_DEPTH
+    global _LOCK_DEPTH, _LOCK_FD
     if _LOCK_DEPTH:
         _LOCK_DEPTH += 1
         try:
@@ -293,9 +302,11 @@ def project_lock():
         fh.write(f"pid {os.getpid()} since {now()}\n")
         fh.flush()
         _LOCK_DEPTH = 1
+        _LOCK_FD = fh.fileno()
         yield
     finally:
         _LOCK_DEPTH = 0
+        _LOCK_FD = None
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
@@ -1757,10 +1768,17 @@ for it, whatever you declare."""
         holdout_rule = """This problem declares no split, so there is no held-out test. Every claim here
 is a reading of whatever you are shown, and the harness records it as such."""
     execution = profile.get("execution") or {}
-    packages = execution.get("packages") or []
-    runtime_rule = ("Use Python standard library and these preinstalled distributions: "
-                    + ", ".join(packages) + ". Do not install packages or use the network."
-                    if packages else "Python standard library only. No third-party packages or network.")
+    runtime = execution_runtime(profile)
+    packages = runtime.get("packages") or {}
+    runtime_rule = ("The execution interpreter is " + runtime["executable"]
+                    + " (Python " + runtime["python_version"] + "). Installed distributions: "
+                    + (", ".join(f"{name}=={version}" for name, version in sorted(packages.items()))
+                       or "none reported by interpreter metadata")
+                    + ". Declared package requirements are not a whitelist of available libraries. "
+                    "Use installed libraries and the standard library. Do not install packages or use the network. "
+                    "The authoring agent has file and execution tools; planning/review chat roles do not execute code. "
+                    "A numerical experiment may take minutes or hours: declare its finite positive timeout_s "
+                    "in experiment.toml. Lab can submit it as a background job with status and cancellation.")
     sections = {"input": disclosure, "corpus": corpus_brief(profile, lock),
                 "known_claims": known_brief(limit=table_rows, query=problem),
                 "prior_attempts": prior_brief(blind=(exposure == "blind")),
@@ -4016,7 +4034,8 @@ def cmd_check(args) -> None:
     profile = problem_profile()
     runtime = execution_runtime(profile)
     print(f"execution: Python {runtime['python_version']} at {runtime['executable']}; "
-          f"declared distributions {runtime['packages'] or 'standard library only'}")
+          f"{len(runtime['packages'])} installed distributions; "
+          f"declared requirements {runtime.get('declared_versions') or 'none'}")
     kinds = ", ".join(profile["check_kinds"])
     against = ", ".join(profile["comparisons"])
     key = profile["split"].get("key") or ""
@@ -4503,44 +4522,86 @@ def cmd_run(args, reproduces: str = None):
 
 
 def execution_runtime(profile: dict) -> dict:
-    """Describe an existing interpreter and declared distributions; never install anything."""
-    configured = profile.get("execution") or {}
-    requested = str(configured.get("python") or sys.executable)
-    path = Path(requested).expanduser()
-    if path.is_absolute():
-        executable = str(path)
-    elif os.sep in requested:
-        executable = str((ROOT / path).absolute())
-    else:
-        executable = shutil.which(requested) or requested
-    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
-        die(f"execution interpreter does not exist or is not executable: {requested}")
-    packages = list(dict.fromkeys(configured.get("packages") or []))
-    probe = '''import importlib.metadata, json, platform, sys
-versions = {}
-missing = []
-for name in json.loads(sys.argv[1]):
     try:
-        versions[name] = importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
-        missing.append(name)
-print(json.dumps({"python_version": platform.python_version(),
-                  "implementation": platform.python_implementation(),
-                  "packages": versions, "missing": missing}))
-'''
+        runtime = inspect_runtime(ROOT, profile.get("execution") or {})
+    except RuntimeInspectionError as exc:
+        die(str(exc))
+    if runtime.get("missing_packages"):
+        die("execution environment lacks declared distributions: " + ", ".join(runtime["missing_packages"])
+            + ". Select a prepared environment or install them yourself; no packages were installed.")
+    return runtime
+
+
+def cmd_submit(args):
+    """Reserve a known experiment, then launch the ordinary runner asynchronously."""
+    with lab_jobs.submission_lock(ROOT):
+        with project_lock():
+            spec = load_spec(args.path)
+            runtime = execution_runtime(problem_profile())
+            # Hashing a large L0 belongs to the observable worker. Pin its lock
+            # here; the ordinary runner still verifies every input before code.
+            require_lock()
+            paths = [PROBLEM, LOCK, Path(runtime["executable"]), spec["_dir"] / "experiment.toml",
+                     spec["_dir"] / spec["code"], spec["_dir"] / spec["verifier"]]
+            provenance = spec["_dir"] / "provenance.json"
+            if provenance.exists():
+                paths.append(provenance)
+            for path in paths:
+                if not path.is_file():
+                    die(f"missing job input: {path}")
+            request = {"experiment": spec["_path"], "runtime": runtime,
+                       "timeout_s": spec.get("timeout_s", 3600),
+                       "inputs": {str(path.resolve()): sha256_file(path) for path in paths}}
+            directory = lab_jobs.create_job(ROOT, request)
+        result = lab_jobs.launch_job(ROOT, __file__, directory)
+    print(json.dumps(result, indent=2))
+    if result["state"] == "failed":
+        raise SystemExit(1)
+
+
+def cmd_job_run(args):
+    directory = lab_jobs.job_directory(ROOT, args.job)
+
+    def run():
+        request = lab_jobs.read_json(directory / "request.json")
+        if Path(request["project"]) != ROOT:
+            die("job belongs to another project")
+        changed = [path for path, sha in request["inputs"].items()
+                   if not Path(path).is_file() or sha256_file(Path(path)) != sha]
+        if changed:
+            die("job inputs changed after submission: " + ", ".join(changed))
+        return _cmd_run(argparse.Namespace(path=request["experiment"]))
+
     try:
-        proc = subprocess.run([executable, "-c", probe, json.dumps(packages)],
-                              capture_output=True, text=True, timeout=15)
-        info = json.loads(proc.stdout) if proc.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
-        die(f"cannot inspect execution interpreter {requested}: {exc}")
-    if not isinstance(info, dict):
-        die(f"cannot inspect execution interpreter {requested}; check the existing environment")
-    if info.get("missing"):
-        die(f"execution environment lacks declared distributions: {', '.join(info['missing'])}. "
-            "Select a prepared environment or install them yourself; no packages were installed.")
-    return {"executable": executable, "executable_sha256": sha256_file(Path(executable)),
-            **info}
+        with project_lock():
+            if lab_jobs.read_json(directory / "state.json")["state"] != "queued":
+                die("job already started or cancelled; inspect status instead of replaying it")
+            lab_jobs.run_worker(directory, run)
+    except KeyboardInterrupt:
+        raise SystemExit(130)
+    except BaseException as exc:
+        # Lock rejection can precede the worker heartbeat. Make that launch
+        # outcome visible instead of leaving an apparently queued job forever.
+        if lab_jobs.read_json(directory / "state.json")["state"] == "queued":
+            lab_jobs.update_state(directory, state="failed", phase="launch", error=str(exc),
+                                  finished_at=now(), finished_unix=time.time(), returncode=1)
+        raise
+
+
+def cmd_status(args):
+    try:
+        value = lab_jobs.status(ROOT, args.job) if args.job else lab_jobs.list_status(ROOT)
+    except (OSError, ValueError) as exc:
+        die(str(exc))
+    print(json.dumps(value, indent=2))
+
+
+def cmd_cancel(args):
+    try:
+        value = lab_jobs.cancel(ROOT, args.job)
+    except (OSError, ValueError) as exc:
+        die(str(exc))
+    print(json.dumps(value, indent=2))
 
 
 def snapshot_protocol(spec: dict, run_dir: Path) -> dict:
@@ -4701,11 +4762,18 @@ def _cmd_run(args, reproduces: str = None) -> None:
     env.update({"L0": str(code_l0), "OUT": str(out_dir),
                 "IN": str(in_dir), "RUN": str(run_dir), "ATTEMPT": attempt})
 
+    lab_jobs.stage_progress(run_dir, state="running", phase="preparing",
+                            experiment=spec["_path"], child=None, elapsed_s=0)
     t0 = time.time()
     try:
-        proc = subprocess.run([runtime["executable"], str(code_path)], cwd=spec["_dir"],
-                              env=env, timeout=spec.get("timeout_s", 3600),
-                              capture_output=True, text=True)
+        proc = lab_jobs.run_stage([runtime["executable"], str(code_path)], cwd=spec["_dir"],
+                                  env=env, timeout=spec.get("timeout_s", 3600),
+                                  run_dir=run_dir, phase="derive", lock_fd=_LOCK_FD)
+    except KeyboardInterrupt:
+        _finish(attempt, exp_id, depth, "crashed", {"error": "execution cancelled"}, [], run_dir,
+                time.time() - t0, spec, run_in, lock, code_path, verify_path,
+                "Execution cancelled; no scientific verdict.")
+        raise
     except (subprocess.TimeoutExpired, OSError) as exc:
         (run_dir / "code.log").write_text(f"execution failed: {exc}\n")
         _finish(attempt, exp_id, depth, "crashed", {"error": "timeout"}, [], run_dir,
@@ -4762,10 +4830,15 @@ def _cmd_run(args, reproduces: str = None) -> None:
             "previous_uses": prior_uses, "required": required,
             "trusted_verifier": spec["_trusted_verifier"]})
     try:
-        vproc = subprocess.run([runtime["executable"], str(verify_path)],
-                               input=json.dumps(payload), cwd=spec["_dir"], env=venv,
-                               timeout=spec.get("timeout_s", 3600),
-                               capture_output=True, text=True)
+        vproc = lab_jobs.run_stage([runtime["executable"], str(verify_path)],
+                                   input_text=json.dumps(payload), cwd=spec["_dir"], env=venv,
+                                   timeout=spec.get("timeout_s", 3600), run_dir=run_dir,
+                                   phase="verify", lock_fd=_LOCK_FD)
+    except KeyboardInterrupt:
+        _finish(attempt, exp_id, depth, "verifier_error", {"error": "verification cancelled"},
+                artifacts, run_dir, time.time() - t0, spec, run_in, lock, code_path,
+                verify_path, "Verification cancelled; no scientific verdict.")
+        raise
     except (subprocess.TimeoutExpired, OSError) as exc:
         (run_dir / "verifier.log").write_text(f"execution failed: {exc}\n")
         _finish(attempt, exp_id, depth, "verifier_error",
@@ -5036,6 +5109,8 @@ def _finish(attempt, exp_id, depth, status, result, artifacts, run_dir,
         },
     }
     append(record)
+    lab_jobs.stage_progress(run_dir, state="finished", phase="finished", child=None,
+                            scientific_status=status, elapsed_s=round(duration, 3))
     return record
 
 
@@ -6288,6 +6363,22 @@ def main() -> None:
     p = sub.add_parser("run", help="run an experiment directory")
     p.add_argument("path")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("submit", help="run an experiment in the background with durable logs and status")
+    p.add_argument("path")
+    p.set_defaults(func=cmd_submit)
+
+    p = sub.add_parser("status", help="read job status and live numerical-stage progress")
+    p.add_argument("job", nargs="?", help="job id returned by submit; omit to list jobs and active attempts")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("cancel", help="stop a submitted job and its running numerical process group")
+    p.add_argument("job")
+    p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("_job-run", help=argparse.SUPPRESS)
+    p.add_argument("job")
+    p.set_defaults(func=cmd_job_run)
 
     p = sub.add_parser("ls", help="list attempts and proposals")
     p.set_defaults(func=cmd_ls)

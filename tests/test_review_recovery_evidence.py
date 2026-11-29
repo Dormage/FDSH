@@ -205,6 +205,32 @@ class PendingReviewEvidenceTests(unittest.TestCase):
                 after = {path: path.read_bytes() for path in fixture.project.rglob("*") if path.is_file()}
                 self.assertEqual(before, after)
 
+    def test_explicit_larger_authoring_allowances_preserve_consumed_history(self):
+        fixture = PendingFixture(self.root, revision=8, compactions={0: 3})
+        fixture.record.update(max_implementation_revisions=8, max_implementation_compactions=8)
+        write_json(fixture.destination / "round.json", fixture.record)
+        fixture.capture()
+        state = fixture.load()
+        self.assertEqual(state["revision"], 8)
+        self.assertEqual(state["compactions_used"], 3)
+        self.assertEqual(len(state["reviews"]), 8)
+        self.assertEqual(len(state["implementation_history"]), 11)
+
+    def test_three_digit_revision_is_selected_after_older_two_digit_checkpoint(self):
+        fixture = PendingFixture(self.root, revision=100)
+        fixture.record.update(max_implementation_revisions=100)
+        write_json(fixture.destination / "round.json", fixture.record)
+        fixture.capture()
+        # Completed older stages have their reviews and authoring in the
+        # protected history. Their pending checkpoint is no longer the target.
+        old = copy.deepcopy(fixture.pending)
+        old["revision"] = 99
+        write_json(fixture.destination / "implementation_pending_99.json", old)
+        state = fixture.load()
+        self.assertEqual(state["pending_file"], "implementation_pending_100.json")
+        self.assertEqual(state["revision"], 100)
+        self.assertEqual(len(state["reviews"]), 100)
+
     def test_compaction_and_correctness_revisions_preserve_their_distinct_counters(self):
         scenarios = ((0, {0: 1}, 1, 1), (0, {0: 2}, 2, 2),
                      (1, {0: 1}, 1, 0), (1, {1: 1}, 1, 1), (1, {0: 1, 1: 1}, 2, 2))
