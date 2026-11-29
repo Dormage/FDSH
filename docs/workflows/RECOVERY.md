@@ -18,11 +18,11 @@ error message to 86,400 seconds while leaving its condition at 7,200. Keep a
 record of that patch before taking the updated branch. The runtime condition and
 message must agree; increasing a message alone cannot change a budget.
 
-The discovery, prompt-transport, design-revision and implementation-feedback
-PRs have been merged. The current follow-up branch is
-`fix/implementation-size-recovery`, based on `main`; it adds explicit source
-budgets, bounded compaction and recovery of a proven pre-review size failure.
-The later handoff also reports uncommitted changes to `lab`. Preserve the actual
+The discovery, prompt-transport, design-revision, implementation-feedback and
+source-compaction PRs have been merged. The current follow-up branch is
+`fix/streamed-bounded-reviews`, based on `main`; it adds streaming, focused review
+tasks and evidence-checked continuation of a new bounded review.
+The later handoff reports uncommitted changes to `lab` and `discovery.py`. Preserve the actual
 diff; its prose description is not a review of those exact bytes. For the paths
 in the handoff, when
 creating the new local branch for the first time:
@@ -33,9 +33,9 @@ study_dir=/home/dormage/Documents/Research/FungiDSH/study
 git -C "$harness_dir" status --short
 git -C "$harness_dir" diff -- lab discovery.py
 git -C "$harness_dir" stash push -m "Preserve local harness changes before recovery update" -- lab discovery.py
-git -C "$harness_dir" fetch origin main fix/implementation-size-recovery
-git -C "$harness_dir" switch --create fix/implementation-size-recovery \
-  --track origin/fix/implementation-size-recovery
+git -C "$harness_dir" fetch origin main fix/streamed-bounded-reviews
+git -C "$harness_dir" switch --create fix/streamed-bounded-reviews \
+  --track origin/fix/streamed-bounded-reviews
 ```
 
 This preserves the reported edit in Git's stash and switches the existing
@@ -51,25 +51,42 @@ directories should remain intact.
 Edit the existing `discovery.toml`; retain its endpoint, model ID and API-key
 environment-variable name:
 
+The effort setting below is a starting configuration for a new round. An
+existing pending bounded review must retain its original global and reviewer
+effort settings exactly, including omitted settings.
+
 ```toml
 [model]
 base_url = "https://hivecore.famnit.upr.si/v1"
 name = "DeepSeek-V4.1-Flash"
 api_key_env = "DEEPSEEKV4_API_KEY"
 max_parallel = 3
+stream = true
 timeout_s = 900
+stream_total_timeout_s = 3600
 max_tokens = 32768
 max_tokens_limit = 32768
 temperature = 0.2
 schema_retries = 2
 http_retries = 2
 
+[model.review]
+max_tokens = 16384
+reasoning_effort = "low"
+
 [research]
 image_derived_graphs = true
+implementation_review = "bounded"
 max_design_revisions = 1
 max_implementation_revisions = 1
 max_implementation_compactions = 1
 # data_contract = "data_contract.json"
+
+[research.review]
+finding_batch_size = 3
+max_tasks = 128
+max_findings = 128
+max_resumes = 2
 ```
 
 These endpoint values come from the operator's configuration. The repository
@@ -77,22 +94,31 @@ does not certify the endpoint's availability or model identity. Keep secrets in
 the named environment variable; never place a key in the TOML file or a run log.
 
 The default completion budget and operator ceiling remain 32,768 tokens. A
-larger deployment budget now requires an explicit `max_tokens_limit`, no higher
-than the harness's 196,608 ceiling, and `max_tokens` must not exceed that value.
-For example, if the served deployment supports the limit reported in the later
-handoff, `max_tokens_limit = 196608` permits `max_tokens = 131072`. This is an
-operator-declared bound, not automatic discovery or independent verification of
-the server's output capacity. Keep it within the actual deployment's limits.
+larger budget requires an explicit `max_tokens_limit`; values above 196,608 also
+require declared `context_window_tokens` and `input_token_reserve`. The ceiling
+plus reserve must fit that context window. The configurable maximum is
+1,048,576, an operator bound rather than a verified server capacity. The
+[streaming and review guide](BOUNDED_REVIEW.md) includes the reported larger
+deployment example and its limitations. Keep the ceiling within the actual
+deployment's limits, and use smaller review tasks before enlarging every call.
 The server may count reasoning and visible output against one token budget.
 Raising `max_tokens` cannot repair a missing field or missing candidate, and a
 longer timeout cannot repair a truncated response. A schema repair is a separate
 recorded model call, so its cost is additional to the original call.
 
+The private-gateway handoff reports that `reasoning_effort="low"` completes a
+small probe with reasoning present. Omit that option if the deployment does not
+support it. The harness never disables reasoning as an automatic fallback and
+rejects diagnostic `thinking`/`chat_template_kwargs` overrides. Streaming uses
+the socket/idle `timeout_s` and a separate `stream_total_timeout_s` deadline;
+neither a missing terminal response nor a partial stream can authorize execution.
+
 The per-experiment `execution_parameters.runtime_seconds` remains an integer in
 1–7,200. The model must propose a computation that fits this limit or explicitly
 request a different study design. The harness must not silently shorten a
 registered simulation or accept a budget that it cannot enforce. `--timeout`
-controls DSH authoring work; `model.timeout_s` controls endpoint reads.
+controls DSH authoring work; `model.timeout_s` controls endpoint reads. The
+streaming total deadline is independently bounded at 1–86,400 seconds.
 
 ### Transient HTTP responses
 
@@ -318,8 +344,8 @@ the cutoff solely to let the code run. See
 
 New rounds can repair a code implementation once by default, controlled by
 `[research].max_implementation_revisions` (0–2). A `revise` decision with no
-explicit protocol/data blocker leads to a fresh DSH proposal and three fresh
-reviews. It supplies the previous source, verifier, specification and reviews
+explicit protocol/data blocker leads to a fresh DSH proposal and fresh review
+tasks. It supplies the previous source, verifier, specification and reviews
 as hash-bound files in `revision_context/`, not large prompt arguments.
 The old proposal remains unchanged. All experiment-specification fields except
 code/verifier paths must remain unchanged, and carried findings must be
@@ -359,7 +385,7 @@ model review, then a fresh DSH session can rewrite it under the identical
 specification. The full prior source and every unresolved finding travel by
 file in an `implementation_compaction` context, bounded at 512 KiB per file and
 1 MiB for the complete handoff. No source is truncated or discarded. A compact
-replacement still faces the three normal reviews and retains the already-used
+replacement still faces its frozen review strategy and retains the already-used
 correctness-revision budget; size repair cannot obtain extra votes on unchanged
 reviewed code.
 
@@ -431,20 +457,22 @@ subprocess-death regression tests.
 
 ## How the three inference slots are used
 
-The runner uses three concurrent roles at two points in an executable cycle:
+The runner uses up to three concurrent calls during planning and implementation
+review:
 
 1. The proposer, skeptic and vision/measurement auditor examine the study in
    separate contexts at the same time.
 2. A subsequent adjudication selects a candidate; any permitted design
    amendment and control review follow sequentially before freezing. DSH then
    writes the implementation and verifier while holding one reserved slot.
-3. Three fresh contexts review the generated source concurrently, focusing on
-   protocol fidelity, algorithm correctness and verifier/statistical validity.
-   An eligible code revision adds one DSH authoring session and three fresh
-   source reviews, within the frozen implementation-revision budget.
+3. The default bounded review assigns six core tasks, each with two explicit
+   obligations, in waves of up to three fresh contexts. Protocol, algorithm and
+   verification reviewers receive complete named scripts. An eligible code
+   revision adds one DSH session, six core tasks and small carried-finding
+   batches, within the frozen implementation-revision budget.
    Oversized output is compacted before its review, within the separate total
    compaction budget; the oversized draft itself receives no review calls.
-4. If all three reviews complete without a blocking issue, `lab` runs the
+4. If all checks complete without a blocking issue, `lab` runs the
    numerical experiment. A subsequent interpretation call reads its recorded
    outcome and proposes the next informative step.
 
@@ -454,11 +482,13 @@ started clients do not participate in the runner's file-lock pool. Adjudication
 and interpretation follow their inputs, so they do not start while those inputs
 are still being produced.
 
-A full cycle without a design amendment or code revision has eight direct calls before schema
-repairs: three initial roles, one adjudicator, three source reviewers and one
-interpreter. Each completed design amendment adds two direct calls, with one
-pair allowed by default. Each code revision adds three direct review calls and
-another bounded DSH authoring session, with one revision allowed by default.
+A full cycle with no design amendment, code revision or task split has eleven
+direct calls: three initial roles, one adjudicator, six core review tasks and
+one interpreter. The legacy `whole` strategy retains eight. Each completed
+design amendment adds two direct calls, with one pair allowed by default. Each
+code revision adds six core review calls, carried-finding batches and another
+bounded DSH session, with one revision allowed by default. Finite task splits
+and schema repairs add recorded calls within their respective budgets.
 Each source compaction adds a DSH session before the affected review stage.
 A final size stop has a deterministic postmortem and no interpretation call.
 DSH authoring adds its own bounded model/tool turns,
@@ -469,6 +499,32 @@ will reach execution: a single reviewer's concrete blocking issue or veto stops
 adoption. The harness cannot overrule it with two favorable votes. These roles
 share the same model, so agreement is review evidence rather than independent
 scientific confirmation.
+
+### Continue an interrupted bounded review
+
+New rounds save a pending-review checkpoint before task inference. Completed
+tasks retain accepted receipts, so a failed or unstarted task can continue
+without repeating planning or authoring. Check the original evidence first:
+
+```bash
+python3 discovery.py resume-review --project "$study_dir" --round ROUND_ID
+```
+
+If eligible and the endpoint is idle, explicitly continue:
+
+```bash
+python3 discovery.py resume-review --project "$study_dir" --round ROUND_ID \
+  --dsh-profile headless --timeout 900 --execute
+```
+
+The default allows two durable continuation grants per round. Original source
+hashes, specification, input profile, ledger and consumed revision/compaction
+budgets must still match. A previous adoption or numerical attempt prevents
+continuation. Changing transport or completion budgets does not allow changing
+the model identity, declared reasoning effort, scientific protocol or accepted
+findings. The command does not manufacture missing checkpoints for old locally
+patched rounds. See [bounded review](BOUNDED_REVIEW.md) and the
+[handoff analysis](../research/REVIEW_FAILURE_HANDOFF.md).
 
 ## Verify what the image packet actually contains
 
@@ -602,10 +658,13 @@ responses. A complete-looking JSON file by itself is insufficient. If these
 records are missing or inconsistent, preserve the directory and start a new
 round; do not edit the old transcripts to make them pass.
 
-`resume` allows operational changes to `timeout_s`, `max_tokens`,
-`max_tokens_limit`, `http_retries`, `schema_retries`, `max_parallel` and the API-key environment-variable name.
-The endpoint, served model name, temperature and image-derived-graph setting stay
-fixed. Each structured role can use at most the configured number of schema
+`resume` allows operational changes to socket/stream deadlines, `stream`, token
+budgets (including the reviewer override), declared context/reserve, HTTP/schema
+retry limits, `max_parallel` and the API-key environment-variable name. Original
+accepted requests are still checked with their recorded request options.
+The endpoint, served model name, temperature, image-derived-graph setting and
+both declared reasoning-effort settings stay fixed. Each structured role can
+use at most the configured number of schema
 repairs, never more than two across its recorded history. Repeatedly invoking
 `resume` does not reset that budget. Repair preserves previously valid fields
 and must supply a complete answer that passes every validator. It cannot change
@@ -659,7 +718,7 @@ completed protocol until it gives a desirable answer.
 
 | Failure | Meaning | Correct recovery |
 | --- | --- | --- |
-| `finish_reason=length` | The server stopped before completing the response. | Preserve the response; use a bounded, adequate completion budget and retry the failed stage explicitly. Do not parse its visible JSON as accepted output. |
+| `finish_reason=length` | The server stopped before completing the response. | Preserve it. Bounded review can split a fully received multi-obligation task into fixed smaller tasks; an atomic failure stops. Use an eligible explicit continuation for unfinished work. Never accept the truncated content. |
 | A required field is missing or too short | The complete response violates its output contract. | Send the exact validation issue and original content back for bounded repair; revalidate every required field. |
 | The adjudicator omits H2/H3 | Some proposed hypotheses have no recorded disposition. | Require one candidate per proposed ID, including explicit `reject`, `revise` or `needs_new_data` decisions. A mention in `stop_reason` is insufficient. |
 | `runtime_seconds` exceeds 7,200 | The proposed computation exceeds the execution contract. | Ask the model to produce a feasible plan; do not silently clamp the time or relax the validator. |
@@ -667,6 +726,7 @@ completed protocol until it gives a desirable answer.
 | Missing lock, claims or dependency | The study cannot run the proposed experiment yet. | Finish local setup before making expensive planning calls with `--execute`. |
 | `Argument list too long` / `E2BIG` at DSH launch | The prompt exceeded the operating system's argument limit before the agent started. | Update the bounded disclosure and stdin handoff; retain full-exposure provenance and the failed record. |
 | Generated script exceeds the implementation-review budget | An authored script is too large for complete review; no scientific verdict follows from this stop. | Use explicit source budgets and bounded compaction; a proven older pre-review size failure can use `recover-implementation` without repeating planning. |
+| Bounded implementation review is incomplete | Some assigned checks have no valid answer; accepted peers remain saved. | Inspect the pending checkpoint with `resume-review`; continue explicitly within frozen grants and budgets, without repeating completed tasks or numerical trials. |
 
 Valid scientific rejection, uncertainty or a request for new data is not a schema
 failure. Do not repeatedly repair those answers until they advance a hypothesis.

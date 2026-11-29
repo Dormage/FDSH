@@ -36,16 +36,20 @@ record. See [design revision](#resolve-specific-controls-before-execution).
 
 With `--execute`, DSH writes the implementation and verifier. The companion
 checks protocol identity, exact parameters, decision rule and time budget,
-then checks that both complete scripts fit the declared source budget before
-running three fresh review contexts concurrently. They examine protocol
-fidelity, algorithm correctness, and verifier/statistical validity. Every review
-must complete and find the implementation aligned; a concrete blocking issue
-from any reviewer stops adoption. The harness does not use a majority vote to
-erase that issue.
+then checks that both complete scripts fit the declared source budget. The
+default `bounded` review assigns six focused tasks to protocol, algorithm and
+verification reviewers, in waves of up to three calls. Every task receives its
+complete named scripts. All obligations and carried finding IDs must be
+accounted for; a concrete blocking issue from any reviewer stops adoption.
+Accepted tasks are checkpointed, and a completed length-limited response can
+split a multi-obligation task into finite smaller tasks without accepting its
+truncated answer. See [bounded review and continuation](BOUNDED_REVIEW.md).
 
 A `revise` decision can trigger one bounded code-repair pass: DSH receives the
-previous authored files and exact feedback, writes a new proposal, and three
-fresh contexts review it. The frozen scientific specification stays unchanged.
+previous authored files and exact feedback, writes a new proposal, and fresh
+tasks review it. Earlier findings are assigned in small batches to their
+original reviewer role, with every ID retained. The frozen scientific
+specification stays unchanged.
 An explicit protocol/data contradiction or `reject` requires a new protocol;
 it is not repaired by changing code until a reviewer approves it.
 
@@ -77,8 +81,8 @@ two stages whose tasks can run concurrently:
 | Design revision, when needed | One amendment call followed by one control-review call; default maximum one pair. | Explicit resolution of every carried control, with protected scientific commitments unchanged. |
 | DSH authoring | One reserved slot while the coding agent writes the implementation and checker. | Code and an experiment specification bound to the frozen protocol. |
 | Source compaction, when needed | One new DSH session before source review; default maximum one per round. | Complete readable scripts within the byte limit, with the specification and unresolved findings preserved. |
-| Implementation review | Three simultaneous calls focused on protocol fidelity, algorithm correctness and verifier/statistical validity. | All three reviews complete, with no blocking issue or veto. |
-| Code revision, when eligible | One new DSH session followed by three fresh reviews; default maximum one revision. | Unchanged scientific specification and explicit resolution of carried findings. |
+| Implementation review | Six core tasks, with up to three simultaneous calls; finite scope splits when needed. | All assigned checks complete, with no blocking issue or veto. |
+| Code revision, when eligible | One new DSH session followed by six core tasks and small carried-finding batches; default maximum one revision. | Unchanged scientific specification and explicit resolution of every carried finding. |
 | Numerical experiment | `lab` executes the code and verifier; no planning inference is needed for the calculation. | Recorded artifacts and an actual numerical verdict, or a recorded execution failure. |
 | Interpretation | One subsequent call, including declared diagnostic images when available. | An evidence-grounded assessment and proposed next experiment. |
 
@@ -104,6 +108,7 @@ The default is:
 ```toml
 [research]
 image_derived_graphs = true
+implementation_review = "bounded"  # "whole" retains the legacy three-call review
 max_design_revisions = 1  # 0 disables; maximum 2
 max_implementation_revisions = 1  # code repair after review; 0 disables; maximum 2
 max_implementation_compactions = 1  # source-size repair before review; 0 disables; maximum 2
@@ -179,7 +184,7 @@ specification and findings through a hash-bound `implementation_compaction`
 context. The file handoff permits at most 512 KiB per file and 1 MiB in total;
 larger contexts stop explicitly. The original proposal stays intact. Every
 specification field except the code/verifier paths remains fixed, and earlier
-review findings remain obligations for the next three fresh reviews.
+review findings remain explicit obligations for the replacement's review tasks.
 
 The runner records `implementation_size_00.json` and subsequent
 `implementation_size_<revision>_compaction_<count>.json` receipts, with two-digit
@@ -247,19 +252,32 @@ base_url = "http://127.0.0.1:8000/v1"
 name = "YOUR_EXISTING_VISION_MODEL_ID"
 api_key_env = ""  # or the NAME of an existing environment variable
 max_parallel = 3
+stream = true
 timeout_s = 900
+stream_total_timeout_s = 3600
 max_tokens = 32768
 max_tokens_limit = 32768
 temperature = 0.2
 schema_retries = 2
 http_retries = 2
 
+[model.review]
+max_tokens = 16384
+# reasoning_effort = "low"  # explicit deployment-supported reasoning setting
+
 [research]
 image_derived_graphs = true
+implementation_review = "bounded"
 max_design_revisions = 1
 max_implementation_revisions = 1
 max_implementation_compactions = 1
 # data_contract = "data_contract.json"
+
+[research.review]
+finding_batch_size = 3
+max_tasks = 128
+max_findings = 128
+max_resumes = 2
 ```
 
 The client submits `/chat/completions` requests with `image_url` data blocks. A
@@ -269,7 +287,7 @@ packet. The test suite checks actual byte delivery to a local fixture server;
 it cannot establish that your particular model interprets those bytes correctly.
 
 The program uses three endpoint-wide file-lock slots across its processes and
-reserves one while DSH authors code. The three subsequent implementation reviews
+reserves one while DSH authors code. The subsequent implementation review tasks
 share that same slot pool. Use the same base URL in all study
 configurations. Configure the DSH profile to make one inference at a time;
 unrelated model clients and independently launched DSH processes do not use this
@@ -280,10 +298,13 @@ The completion budget also has to accommodate any reasoning tokens counted by
 the server. The defaults allow a longer response and a longer HTTP read than the
 original 4,096-token/180-second configuration. They are starting budgets, not a
 guarantee that every model response will finish. `max_tokens_limit` defaults to
-32,768; an operator can raise it explicitly within the harness ceiling of
-196,608 when the deployment supports that output budget. `max_tokens` must be
-between 128 and that configured limit. This does not auto-detect a model's
-context or output capacity. Keep `timeout_s` within 1–3,600 seconds. A response ending with
+32,768; `max_tokens` must be between 128 and that operator-declared limit. A
+ceiling above 196,608 additionally requires `context_window_tokens` and
+`input_token_reserve`; the ceiling plus reserve must fit the declared context.
+The maximum configurable ceiling is 1,048,576; this is not a measured provider
+capacity. See the [deployment budget example](BOUNDED_REVIEW.md#configure-the-served-endpoint).
+Keep `timeout_s` within 1–3,600 seconds. Streaming has a separate
+`stream_total_timeout_s` deadline of 1–86,400 seconds. A response ending with
 `finish_reason=length` is incomplete even if its visible text happens to contain
 valid JSON; it is never accepted as a scientific plan. The separate `--timeout`
 option below limits DSH subprocess work, not these HTTP reads.
@@ -298,7 +319,9 @@ the same three inference slots as initial calls.
 Transport retries are separate: `http_retries` allows 0–2 additional attempts
 for explicit 429/500/502/503 responses, with bounded backoff and receipts for
 each attempt. Read timeouts, 504, refusals and incomplete responses are not
-automatically retried. A gateway response cannot prove that its upstream work
+automatically retried. A bounded review may split a fully received length-limited
+task into its fixed smaller obligations; it never retries an interrupted stream
+automatically. A gateway response cannot prove that its upstream work
 stopped, so the client slot cap is not an exactly-once backend guarantee. See
 [transport recovery](RECOVERY.md#transient-http-responses).
 
@@ -496,14 +519,15 @@ python3 discovery.py campaign --project /absolute/path/fungal-study \
   --cycles 6 --max-stalled 2 --dsh-profile headless --timeout 900 --execute
 ```
 
-The cycle budget bounds candidate attempts. A full executable cycle without a
-design amendment or code revision uses eight direct model calls before repairs: three for initial planning, one for
-adjudication, three for implementation review and one for result interpretation.
-Each completed design-amendment/review pair adds two direct calls, so the default
-one-pair budget permits ten in an executable cycle before schema repairs.
-Each eligible code revision adds one DSH authoring session and three fresh
-implementation reviews. With one design amendment and one code revision, that
-is thirteen direct calls plus the two DSH sessions' own model/tool turns.
+The cycle budget bounds candidate attempts. With the default bounded review, a
+full executable cycle without amendments, repairs or scope splits uses eleven
+direct model calls: three for planning, one for adjudication, six for
+implementation review and one for result interpretation. The legacy `whole`
+strategy retains eight. Each design-amendment/review pair adds two direct calls.
+Each eligible code revision adds a DSH authoring session, six new core review
+tasks and a census of carried findings grouped by reviewer role into small
+batches. Finite splits add explicitly recorded tasks. Accepted checkpoints add
+no model calls when reused by `resume-review`.
 Each source compaction adds a bounded DSH session before the affected source
 review; an oversized draft itself receives no review calls. A final size stop
 uses a deterministic postmortem instead of a result-interpretation call.
@@ -530,9 +554,17 @@ Each `.discovery/rounds/<id>/` contains:
 - the frozen data contract and measured profile when configured;
 - source-ID mappings and the exact coding prompt;
 - indexed implementation reviews and prior-source feedback files for any code repairs;
+- bounded task plans, accepted task checkpoints, progress and pending-review receipts;
+- streaming progress, usage and explicitly incomplete partial-response receipts;
 - source-size receipts, original oversized proposals and any compaction handoffs;
 - lab handoff logs and the actual attempt verdict when execution occurred;
 - result interpretation and any snapshotted diagnostic images.
+
+An interrupted bounded review can be inspected with `resume-review --project
+/absolute/path/study --round ROUND_ID` and explicitly continued with `--execute`.
+The command retains consumed authoring budgets and verifies the original
+sources, inputs and ledger before any inference. It does not retry an existing
+numerical attempt. See the [continuation rules](BOUNDED_REVIEW.md#checkpoints-and-continuation).
 
 API keys are read from the named environment variable and are not stored in
 transcripts. Text prompts are stored exactly. Base64 payloads are represented by

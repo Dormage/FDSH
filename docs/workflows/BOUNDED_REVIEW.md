@@ -1,0 +1,185 @@
+# Streaming and bounded implementation review
+
+The November 29 handoff reports that source compaction now works, but long
+review generations end at `finish_reason=length`, often with reasoning and no
+JSON answer. Transport, task size and correctness are separate checks. Streaming
+can keep a response connection active; it cannot make a truncated answer valid.
+The harness does not disable reasoning and divides review into explicit work items.
+
+## Configure the served endpoint
+
+Merge these settings into the existing tables. Keep the deployment's actual
+endpoint, model ID and API-key environment-variable name.
+
+```toml
+[model]
+max_parallel = 3
+stream = true
+timeout_s = 900
+stream_total_timeout_s = 3600
+max_tokens = 32768
+max_tokens_limit = 32768
+schema_retries = 2
+http_retries = 2
+
+[model.review]
+max_tokens = 16384
+reasoning_effort = "low"
+
+[research]
+implementation_review = "bounded"
+max_design_revisions = 1
+max_implementation_revisions = 1
+max_implementation_compactions = 1
+data_contract = "data_contract.json"
+
+[research.review]
+finding_batch_size = 3
+max_tasks = 128
+max_findings = 128
+max_resumes = 2
+```
+
+The handoff reports a successful private-gateway `reasoning_effort="low"` probe.
+That option keeps reasoning enabled in the [public DeepSeek API](https://api-docs.deepseek.com/api/create-chat-completion/),
+but the private endpoint must support it too. Omit the effort option to retain
+the server's default reasoning behavior. The harness never automatically falls
+back to non-thinking mode. Remove the diagnostic `thinking=false` and
+`chat_template_kwargs` settings; they are rejected rather than silently ignored.
+Choose the effort setting before a new round. For `resume-review`, preserve the
+original global and reviewer effort settings exactly, including whether they
+were omitted; adding `"low"` later changes the frozen review configuration.
+
+`timeout_s` is the socket/idle limit (1–3,600 seconds). The streaming total
+deadline is separate (1–86,400 seconds). A stream can fail at either bound;
+increasing the total deadline does not change an idle timeout. HTTP retries stay
+at 0–2 for explicit 429/500/502/503 responses. An interrupted stream, read timeout
+or 504 is not automatically repeated. A gateway response cannot prove that
+upstream work stopped, so even bounded HTTP retries can duplicate backend work.
+
+The former 196,608-token harness ceiling was not a measured server limit. Larger
+operator ceilings now require declarations for the shared context. For example,
+the reported private deployment can be configured as follows if the operator
+has verified that deployment:
+
+```toml
+# In the existing [model] table:
+max_tokens = 262144
+max_tokens_limit = 262144
+context_window_tokens = 326000
+input_token_reserve = 60000
+```
+
+The declared output ceiling plus reserve must fit the declared context window.
+The harness permits an operator ceiling up to 1,048,576; it does not assert that
+any provider supports that value. The reserve is not a tokenizer measurement.
+A short prompt accepted with a large maximum does not demonstrate that a large
+prompt can actually generate that many tokens. Review overrides remain separate
+from the global planning budget; a larger ceiling is not a reason to spend it
+on every review item.
+
+## What the reviewer does
+
+New rounds default to `bounded`. The `whole` strategy remains available for
+legacy behavior, and old frozen rounds retain their original strategy.
+
+There are six initial work items, each with two explicit obligations:
+
+| Role | Work items | Complete source supplied |
+| --- | --- | --- |
+| Protocol reviewer | Input/procedure fidelity; verifier decision/claim scope | Code or verifier, respectively |
+| Algorithm reviewer | Derivation math/exact cases; reference math/result logic | Code or verifier, respectively |
+| Verification reviewer | Independent endpoint/lineage; replication/null/selection scope | Both scripts |
+
+Every item receives the selected frozen hypothesis, specification and declared
+data contract/profile. It does not receive every unrelated hypothesis or the
+full accumulated prose of all earlier reviews. The named scripts are complete,
+hash-bound and subject to the existing 60,000-byte per-file source limit. Review
+is divided by obligation, not by silently truncating source or removing
+cross-file verification.
+
+Each response accounts for its assigned obligations with source excerpts and
+can name at most three concrete findings. `more_findings=true` explicitly
+prevents that scope from being treated as complete. A multi-obligation task can
+split into its fixed individual obligations; a carried-finding batch can split
+into individual IDs. A received terminal `length` response can trigger the
+same finite split. Its content is never accepted as a completed answer. An
+atomic task that still cannot complete stops the review.
+
+Carried findings are assigned in small batches to fresh contexts of their
+original reviewer role. Every ID must be accounted for exactly once. There is
+no top-12 selection or silent omission. Unresolved findings retain a veto, and
+new findings remain reportable. The default registry holds 128 findings and is
+configurable up to 256. Exceeding it blocks execution with the task outputs
+retained; it never discards inconvenient findings.
+
+Up to three tasks run in each wave. After a transport or contract failure, no
+new wave starts; the active peers finish and save their results. This preserves
+useful work without launching more tasks while a timed-out server may still be
+busy. One role's blocker cannot be outvoted by the other roles.
+
+## Checkpoints and continuation
+
+Before reviewing a proposal, the round writes
+`implementation_pending_<revision>.json`, binding the source/specification,
+previous reviews, source-size and authoring receipts, used authoring/compaction
+budgets, frozen inputs and ledger.
+Each stage also retains:
+
+- `implementation_tasks_<revision>/plan.json`: exact task census and policy.
+- Individual accepted task responses and any finite split receipts.
+- `progress-*.json`: completed, split, failed and queued work items.
+- The normal `calls/*.request.json`, response and acceptance receipts.
+
+If a bounded review is interrupted, first check eligibility without inference:
+
+```bash
+python3 discovery.py resume-review --project /absolute/path/study --round ROUND_ID
+```
+
+Then continue it explicitly once the endpoint is idle:
+
+```bash
+python3 discovery.py resume-review --project /absolute/path/study --round ROUND_ID \
+  --dsh-profile headless --timeout 900 --execute
+```
+
+Accepted task checkpoints are reused; failed/unstarted tasks continue. Planning
+and the existing code authoring are not repeated. The original correctness and
+compaction budgets remain spent. If review subsequently requires a code repair,
+only the original remaining repair allowance applies. Adoption and execution
+still require a completed review without blockers.
+
+The default permits two explicit review continuations across the round. Each
+grant is durable before inference. A prior grant without a terminal receipt,
+changed evidence, new authoring, adoption or any execution evidence prevents
+automatic continuation. A numerical trial is never retried by this command.
+Source, context and earlier accepted findings must remain unchanged. The token
+budget or streaming transport may be adjusted for a pending request, but the
+model identity and declared reasoning effort remain fixed.
+
+This continuation format applies to newly checkpointed bounded reviews. It does
+not invent missing checkpoints for older locally modified runs. Preserve those
+rounds and the uncommitted patch before updating; do not use `lab init --force`
+as a recovery step. The separate `recover-implementation` command retains its
+narrow legacy size-failure scope.
+
+## Streaming evidence
+
+The SSE parser follows the [WHATWG framing rules](https://html.spec.whatwg.org/multipage/server-sent-events.html):
+UTF-8, line endings, comments and multiline event data. A completed chat response
+additionally needs a terminal finish reason and `[DONE]`. Usage can arrive on
+the final choice or a separate usage-only frame. Tool calls, malformed frames,
+identity changes and incomplete termination fail closed.
+
+Wire, answer and reasoning budgets are separate: 64 MiB wire, 4 MiB answer,
+4 MiB reasoning, and 256 KiB per frame. Stream progress receipts contain counts,
+hashes and timing. Failed streams retain an explicitly incomplete partial
+response; it is never an accepted answer. These measurements distinguish a
+long reasoning trace, a missing final JSON object and a transport interruption.
+
+The implementation uses more small calls than the legacy three-call review.
+An initial review has six work items; carried batches and finite splits add
+explicitly counted calls. Cached tasks add no inference on continuation.
+Checkpointing improves recovery and narrows each task; it does not guarantee
+that the model will find every defect or that every atomic task will finish.

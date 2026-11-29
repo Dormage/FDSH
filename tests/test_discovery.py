@@ -249,7 +249,7 @@ def config(project, url, require_graphs=True):
     path.write_text(
         '[model]\nbase_url = ' + json.dumps(url) + '\nname = "fixture-vision"\n'
         'api_key_env = "FDSH_TEST_KEY"\nmax_parallel = 3\ntimeout_s = 10\n'
-        'max_tokens = 4096\ntemperature = 0.2\n[research]\nimage_derived_graphs = '
+        'max_tokens = 4096\ntemperature = 0.2\n[research]\nimplementation_review = "whole"\nimage_derived_graphs = '
         + str(require_graphs).lower() + '\n', encoding="utf-8")
     return path
 
