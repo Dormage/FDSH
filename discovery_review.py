@@ -14,12 +14,15 @@ from pathlib import Path
 import time
 
 from discovery_budget import inspect_sources, read_review_sources
+from discovery_evidence import physical_lines, validate_evidence
 
 
 ROLES = ("implementation_reviewer", "algorithm_reviewer", "verification_reviewer")
 CATEGORIES = ("protocol_mismatches", "correctness_risks", "verification_gaps", "protocol_blockers")
 DEFAULT_POLICY = {"mode": "bounded", "finding_batch_size": 3, "max_tasks": 128,
                   "max_findings": 128, "max_resumes": 2}
+LEGACY_REVIEW_FORMAT = "fdsh-bounded-review-v1"
+REVIEW_FORMAT = "fdsh-bounded-review-v2"
 CHECKLIST = (
     (ROLES[0], "inputs", ("code",), (
         ("declared_inputs", "Trace exact input membership, graph selection, ID namespaces/joins, units and missingness denominators against the frozen contract."),
@@ -78,12 +81,14 @@ def validate_policy(policy):
     return dict(policy)
 
 
-def _schema(task):
+def _schema(task, review_format=LEGACY_REVIEW_FORMAT):
     text = lambda minimum=1, maximum=1200: {"type": "string", "minLength": minimum, "maxLength": maximum}
     ids = [item["id"] for item in task["checks"]]
     finding_ids = [item["id"] for item in task["carried"]]
     excerpt = {"source_file": {"type": "string", "enum": list(task["sources"]) + ["spec"]},
                "source_excerpt": text(1, 1500)}
+    if review_format != LEGACY_REVIEW_FORMAT:
+        excerpt["source_line"] = {"type": "integer", "minimum": 1}
     return {"type": "object", "additionalProperties": False, "required": [
         "checks", "findings", "carried_finding_checks", "more_findings", "reason"], "properties": {
         "checks": {"type": "array", "x-id-field": "check_id", "x-required-ids": ids,
@@ -106,14 +111,39 @@ def _schema(task):
 
 
 def _validate_answer(output, task, sources, spec):
-    available = {key: sources[key]["content"] for key in task["sources"]}
-    available["spec"] = canonical(spec)
-    for item in output["checks"] + output["findings"] + output["carried_finding_checks"]:
-        source = available.get(item["source_file"])
-        if source is None or item["source_excerpt"] not in source:
-            raise ValueError("bounded review evidence must be an exact excerpt of a supplied source")
+    # Citation grounding has a separate, narrowly repairable validator. This
+    # scientific relationship remains strict: a repair cannot erase a defect.
     if any(row["status"] != "satisfied" for row in output["checks"]) and not output["findings"]:
         raise ValueError("a defective or unresolved obligation must retain a concrete finding")
+
+
+def _review_format(directory):
+    """Existing stages retain byte-identical prompts, schemas and plan hashes."""
+    path = Path(directory) / "plan.json"
+    value = json.loads(path.read_text()).get("format") if path.exists() else REVIEW_FORMAT
+    if value not in (LEGACY_REVIEW_FORMAT, "fdsh-bounded-review-v2"):
+        raise ValueError("unsupported bounded review checkpoint format")
+    return value
+
+
+def _available_sources(task, sources, spec, review_format):
+    available = {key: sources[key]["content"] for key in task["sources"]}
+    available["spec"] = (canonical(spec) if review_format == LEGACY_REVIEW_FORMAT else
+                         json.dumps(spec, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2))
+    return available
+
+
+def _numbered_sources(available, spec):
+    """Render all source lines readably; numbering is display metadata only."""
+    sections = []
+    for key, content in available.items():
+        lines = physical_lines(content)
+        metadata = {"source_file": key, "path": spec.get(key) if key != "spec" else "frozen specification (JSON rendering)",
+                    "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                    "line_count": len(lines), "final_newline": content.endswith(("\n", "\r"))}
+        sections.append("## Source " + key + "\n" + canonical(metadata) + "\n"
+                        + "\n".join(f"{index:06d} | {line}" for index, line in enumerate(lines, 1)))
+    return "\n\n".join(sections)
 
 
 def _task(role, name, sources, checks=(), carried=()):
@@ -183,7 +213,8 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
             tasks.append(_task(role, f"findings_{index:03d}", ("code", "verifier"),
                                carried=owned[index:index + policy["finding_batch_size"]]))
     directory = Path(client.transcript_dir).parent / f"implementation_tasks_{revision:02d}"
-    plan = {"format": "fdsh-bounded-review-v1", "revision": revision, "policy": policy,
+    review_format = _review_format(directory)
+    plan = {"format": review_format, "revision": revision, "policy": policy,
             "protocol_sha256": record["protocol_sha256"], "spec_sha256": digest(spec),
             "source_hashes": {key: row["sha256"] for key, row in sources.items()},
             "carried_sha256": digest(carried), "tasks": tasks}
@@ -204,6 +235,15 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
               "observation belongs in protocol_blockers. The same frozen protocol governs all tasks. "
               "Resolve carried findings only with the actual correction or an evidenced explanation that the "
               "finding is inapplicable; a promise, comment or narrower claim is insufficient.\n")
+    if review_format != LEGACY_REVIEW_FORMAT:
+        common += ("For each citation, set source_file to its supplied logical label and source_line to the "
+                   "one-based line number displayed for that source. Copy ONE complete nonblank source line "
+                   "verbatim into source_excerpt, excluding the line-number prefix. Preserve indentation, "
+                   "operators, quotes, string contents and spacing; JSON-escape it once for the response. "
+                   "Do not paraphrase, wrap lines, insert ellipses or quote a context summary. Only when a "
+                   "source line exceeds 1500 characters, copy an exact contiguous segment from that line, "
+                   "beginning and ending at complete token boundaries. The spec source is the numbered JSON "
+                   "rendering supplied below. A line anchor locates evidence; it does not prove a judgment.\n")
     accepted, failures, expanded = {}, {}, set()
     scheduled = set()
 
@@ -214,9 +254,18 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
         name = key(task)
         split_path = directory / (name + ".split.json")
         children = _split(task)
+        available = _available_sources(task, sources, spec, review_format)
+        source_names = {key: spec.get(key, key) if key != "spec" else "frozen specification (JSON rendering)"
+                        for key in available}
+        def evidence_validator(value):
+            return validate_evidence(value, available,
+                                     require_line=review_format != LEGACY_REVIEW_FORMAT,
+                                     source_names=source_names)
+        rendered = (canonical({k: sources[k] for k in task["sources"]})
+                    if review_format == LEGACY_REVIEW_FORMAT else _numbered_sources(available, spec))
         prompt = (common + "\n# Assigned work\n" + canonical(task)
                   + "\n# Frozen evidence\n" + canonical(evidence)
-                  + "\n# Complete named sources\n" + canonical({k: sources[k] for k in task["sources"]}))
+                  + "\n# Complete named sources\n" + rendered)
         if split_path.exists():
             split = json.loads(split_path.read_text())
             if split.get("task_sha256") != digest(task) or split.get("children") != children:
@@ -224,7 +273,8 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
             _verify_trigger(client, name, split.get("trigger", {}))
             if split.get("cause") == "declared_more_findings":
                 output = client.structured_call(name, prompt,
-                    lambda value: _validate_answer(value, task, sources, spec), schema=_schema(task))
+                    lambda value: _validate_answer(value, task, sources, spec),
+                    schema=_schema(task, review_format), evidence_validator=evidence_validator)
                 if not output["more_findings"] or digest(output) != split.get("output_sha256"):
                     raise ValueError("split review parent findings changed")
                 save_exact(directory / (name + ".json"), output)
@@ -234,7 +284,8 @@ def review(client, proposal_dir, spec, record, *, revision=0, previous_reviews=N
             return "split", None, children
         try:
             output = client.structured_call(name, prompt,
-                lambda value: _validate_answer(value, task, sources, spec), schema=_schema(task))
+                lambda value: _validate_answer(value, task, sources, spec),
+                schema=_schema(task, review_format), evidence_validator=evidence_validator)
         except Exception as exc:
             if children and getattr(exc, "finish_reason", None) == "length" and _finished_at_length(client, name):
                 save_exact(split_path, {"task_sha256": digest(task), "cause": "completed_length",
