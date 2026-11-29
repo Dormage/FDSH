@@ -64,6 +64,11 @@ Streaming supports long reasoning responses with separate idle and total
 deadlines. Neither truncation nor a transport failure counts as an accepted
 review, and the harness never falls back to disabling reasoning.
 
+Source citations now have precise mismatch diagnostics and a bounded repair
+path that preserves the review's decisions and findings. New stages receive
+numbered source lines; existing review checkpoints retain their original
+prompts and can recover safely identifiable quotation-formatting drift.
+
 Generated code and verifier files have an explicit **60,000 UTF-8 byte limit
 each**, checked before model review. Oversized output can receive one bounded
 compaction pass with its full previous source and unresolved findings; it cannot
@@ -75,6 +80,7 @@ at the size check before its target implementation was reviewed or executed.
 - [Setup and operating guide](docs/workflows/DISCOVERY.md)
 - [Recovering failed DeepSeek runs](docs/workflows/RECOVERY.md)
 - [Streaming, bounded review and continuation](docs/workflows/BOUNDED_REVIEW.md)
+- [Source citations, diagnostics and review repair](docs/workflows/REVIEW_EVIDENCE.md)
 - [Check DSH launch and file writing](docs/workflows/DSH_PROBE.md)
 - [Inspect development data contracts](docs/workflows/DATA_CONTRACT.md)
 - [Review of the implementation-stage handoff](docs/research/IMPLEMENTATION_HANDOFF_REVIEW.md)

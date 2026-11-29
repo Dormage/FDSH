@@ -103,14 +103,20 @@ class TestBoundedExecution(unittest.TestCase):
             if (task["role"] == "algorithm_reviewer" and task["name"] == "derivation"
                     and REVERSED_SIGN in sources["code"]["content"]):
                 reply["answer"]["checks"][0]["status"] = "defect"
+                line_number, source_line = next((index, line) for index, line in
+                                               enumerate(sources["code"]["content"].splitlines(), 1)
+                                               if REVERSED_SIGN in line)
                 reply["answer"]["findings"] = [{
                     "category": "correctness_risks",
                     "description": "derive.py reverses observed and baseline, changing the registered endpoint's sign.",
-                    "source_file": "code", "source_excerpt": REVERSED_SIGN,
+                    "source_file": "code", "source_excerpt": source_line, "source_line": line_number,
                 }]
             if task["carried"]:
+                line_number, source_line = next((index, line) for index, line in
+                                               enumerate(sources["code"]["content"].splitlines(), 1)
+                                               if implementation.SIGN_EXCERPT in line)
                 for check in reply["answer"]["carried_finding_checks"]:
-                    check.update(source_file="code", source_excerpt=implementation.SIGN_EXCERPT,
+                    check.update(source_file="code", source_excerpt=source_line, source_line=line_number,
                                  justification="The current expression subtracts the registered baseline from the observation.")
 
         state = Endpoint(hook)

@@ -18,12 +18,14 @@ error message to 86,400 seconds while leaving its condition at 7,200. Keep a
 record of that patch before taking the updated branch. The runtime condition and
 message must agree; increasing a message alone cannot change a budget.
 
-The discovery, prompt-transport, design-revision, implementation-feedback and
-source-compaction PRs have been merged. The current follow-up branch is
-`fix/streamed-bounded-reviews`, based on `main`; it adds streaming, focused review
-tasks and evidence-checked continuation of a new bounded review.
-The later handoff reports uncommitted changes to `lab` and `discovery.py`. Preserve the actual
-diff; its prose description is not a review of those exact bytes. For the paths
+The discovery, prompt-transport, design-revision, implementation-feedback,
+source-compaction and streaming/bounded-review PRs have been merged. The current
+follow-up branch is `fix/review-source-evidence`, based on `main`; it adds precise
+source-citation diagnostics, narrow repair and numbered anchors while preserving
+existing bounded-review task checkpoints.
+The handoffs report uncommitted harness changes. Preserve the actual
+diff, including any edits to the newer review modules; a prose description is
+not a review of those exact bytes. For the paths
 in the handoff, when
 creating the new local branch for the first time:
 
@@ -31,18 +33,20 @@ creating the new local branch for the first time:
 harness_dir=/home/dormage/Documents/Research/FDSH-work
 study_dir=/home/dormage/Documents/Research/FungiDSH/study
 git -C "$harness_dir" status --short
-git -C "$harness_dir" diff -- lab discovery.py
-git -C "$harness_dir" stash push -m "Preserve local harness changes before recovery update" -- lab discovery.py
-git -C "$harness_dir" fetch origin main fix/streamed-bounded-reviews
-git -C "$harness_dir" switch --create fix/streamed-bounded-reviews \
-  --track origin/fix/streamed-bounded-reviews
+git -C "$harness_dir" diff
+git -C "$harness_dir" stash push -m "Preserve local harness changes before recovery update"
+git -C "$harness_dir" fetch origin main fix/review-source-evidence
+git -C "$harness_dir" switch --create fix/review-source-evidence \
+  --track origin/fix/review-source-evidence
 ```
 
-This preserves the reported edit in Git's stash and switches the existing
+This preserves tracked harness edits in Git's stash and switches the existing
 worktree to the follow-up branch; the prior branch remains available. Do not
 blindly reapply the old patch over these tested replacements. If the new branch already exists, use its worktree
 and update it with a normal fast-forward. If Git refuses a switch or update,
 inspect the local changes or divergence; do not force it or discard other work.
+Untracked files are not included in that stash; preserve any conflicting files
+separately rather than forcing the switch.
 No bootstrap, unzip or replacement of the study is needed, and existing round
 directories should remain intact.
 
@@ -54,6 +58,10 @@ environment-variable name:
 The effort setting below is a starting configuration for a new round. An
 existing pending bounded review must retain its original global and reviewer
 effort settings exactly, including omitted settings.
+For the later citation failure, retain that round's reported 196,608 planning /
+65,536 reviewer budgets and default reasoning effort; the
+[source-evidence recovery](REVIEW_EVIDENCE.md) does not require another budget
+or effort experiment.
 
 ```toml
 [model]

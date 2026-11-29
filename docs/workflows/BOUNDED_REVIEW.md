@@ -164,6 +164,16 @@ rounds and the uncommitted patch before updating; do not use `lab init --force`
 as a recovery step. The separate `recover-implementation` command retains its
 narrow legacy size-failure scope.
 
+### Source quotation failures
+
+Fresh review stages now use numbered single-line evidence anchors. Existing v1
+plans retain their exact original prompts and schemas so accepted tasks can be
+reused. Safe formatting differences can be grounded deterministically; other
+citation mismatches receive field-level diagnostics and a bounded citation-only
+repair that preserves decisions and findings. See [source evidence and existing
+round continuation](REVIEW_EVIDENCE.md) for the matching policy, evidence receipts
+and the PR6 migration path.
+
 ## Streaming evidence
 
 The SSE parser follows the [WHATWG framing rules](https://html.spec.whatwg.org/multipage/server-sent-events.html):

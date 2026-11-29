@@ -22,13 +22,29 @@ discovery = recovery.discovery
 
 
 def section(prompt, heading):
-    return json.JSONDecoder().raw_decode(prompt.split(heading, 1)[1].lstrip())[0]
+    text = prompt.split(heading, 1)[1].lstrip()
+    if heading == "# Complete named sources\n" and text.startswith("## Source "):
+        result = {}
+        for block in text.split("## Source ")[1:]:
+            key, rest = block.split("\n", 1)
+            metadata, end = json.JSONDecoder().raw_decode(rest)
+            lines = []
+            for line in rest[end:].lstrip("\n").splitlines():
+                if len(line) >= 9 and line[:6].isdigit() and line[6:9] == " | ":
+                    lines.append(line[9:])
+                else:
+                    break
+            if key != "spec":
+                result[key] = {"content": "\n".join(lines) + ("\n" if metadata["final_newline"] else ""),
+                               "sha256": metadata["sha256"]}
+        return result
+    return json.JSONDecoder().raw_decode(text)[0]
 
 
 def answer(task, sources):
     source_file = task["sources"][0]
     excerpt = sources[source_file]["content"].splitlines()[0]
-    evidence = {"source_file": source_file, "source_excerpt": excerpt,
+    evidence = {"source_file": source_file, "source_excerpt": excerpt, "source_line": 1,
                 "justification": "This fixture supplies an exact current-source reference for the named obligation."}
     return {
         "checks": [{"check_id": row["id"], "status": "satisfied", **evidence} for row in task["checks"]],
@@ -43,7 +59,8 @@ def answer(task, sources):
 def blocker(task, sources, description="The registered input selector is not used by the indicated operation."):
     source_file = task["sources"][0]
     return {"category": "protocol_mismatches", "description": description,
-            "source_file": source_file, "source_excerpt": sources[source_file]["content"].splitlines()[0]}
+            "source_file": source_file, "source_excerpt": sources[source_file]["content"].splitlines()[0],
+            "source_line": 1}
 
 
 class Endpoint:
@@ -144,6 +161,29 @@ class TestBoundedReview(unittest.TestCase):
             self.assertLessEqual(len(task["carried"]), 3)
             self.assertTrue(all(row["role"] == task["role"] for row in task["carried"]))
             self.assertNotIn("DO_NOT_COPY_THE_FULL_REVIEW_HISTORY", request["prompt"])
+
+    def test_numbered_spec_can_be_cited_when_its_canonical_form_exceeds_excerpt_limit(self):
+        self.spec["notes"] = "The complete registered context is retained. " * 80
+        rendered = json.dumps(self.spec, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2)
+        line_number, quoted = next((index, line) for index, line in enumerate(rendered.splitlines(), 1)
+                                   if '"operator": "gt"' in line)
+        self.assertGreater(len(bounded.canonical(self.spec)), 1500)
+
+        def hook(task, sources, ordinal, reply):
+            if task["role"] == "implementation_reviewer" and task["name"] == "decision":
+                reply["answer"]["checks"][0].update(source_file="spec", source_excerpt=quoted,
+                                                    source_line=line_number)
+        state = Endpoint(hook)
+        with recovery.scripted_endpoint(state) as url:
+            result = self.review(self.client(url))
+        self.assertEqual(result["verdict"], "aligned")
+        request = next(row for row in state.requests if row["name"] == "implementation_reviewer_decision")
+        self.assertIn(f"{line_number:06d} | {quoted}", request["prompt"])
+        evidence = discovery.read_json(self.round_dir / "calls/implementation_reviewer_r00_decision.evidence.json")
+        citation = next(row for row in evidence["matches"] if row["source_file"] == "spec")
+        self.assertEqual(citation["source_line_start"], line_number)
+        self.assertEqual(citation["raw_excerpt"], quoted)
+        self.assertEqual(citation["source_sha256"], hashlib.sha256(rendered.encode()).hexdigest())
 
     def test_one_task_blocker_cannot_be_outvoted(self):
         def hook(task, sources, ordinal, reply):

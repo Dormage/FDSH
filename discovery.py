@@ -48,6 +48,7 @@ from discovery_stream import (StreamError, read_chat_stream, CONTENT_LIMIT,
                               REASONING_LIMIT, WIRE_LIMIT)
 from discovery_budget import (SourceBudgetError, budget_prompt, inspect_sources,
                               read_review_sources, repair_prompt)
+from discovery_evidence import EvidenceError, EvidenceReport
 
 
 ROOT = Path(__file__).resolve().parent
@@ -1163,12 +1164,55 @@ class ModelClient:
             # redacted receipt retains the diagnostic; suppress an unsafe cause.
             raise ContractError(f"{role} endpoint call failed: {type(exc).__name__}: {diagnostic}{hint}") from None
 
-    def structured_call(self, role, prompt, validator, images=None, schema=None):
+    @staticmethod
+    def _evidence_path(request_path):
+        return request_path.with_name(request_path.name.replace(".request.json", ".evidence.json"))
+
+    def _evidence_issues(self, request_path, answer, shape_errors, evidence_validator):
+        """Record citation checks separately from shape and scientific decisions.
+
+        Citation validation also visits structurally partial answers so a bad
+        quote cannot become immutable merely because another field is missing.
+        Only a typed, leaf-scoped citation error enters the repair allowance.
+        """
+        if evidence_validator is None:
+            return []
+        try:
+            matches = evidence_validator(answer)
+        except EvidenceError as exc:
+            errors, matches = exc.errors, exc.matches
+            allowed = re.compile(r"/(checks|findings|carried_finding_checks)/[0-9]+/"
+                                 r"(source_file|source_excerpt|source_line)")
+            if (not isinstance(errors, list) or not errors
+                    or any(not isinstance(row, dict) or not isinstance(row.get("path"), str)
+                           or not allowed.fullmatch(row["path"]) for row in errors)
+                    or set(exc.invalid_paths) != {row["path"] for row in errors}):
+                raise ContractError("evidence validator attempted to relax a non-citation field") from exc
+        else:
+            if not isinstance(matches, EvidenceReport):
+                raise ContractError("evidence validator did not return a typed source-evidence report")
+            errors = []
+        receipt = {"format": "fdsh-source-evidence-validation-v1", "output_sha256": digest(answer),
+                   "shape_valid": not shape_errors, "evidence_valid": not errors,
+                   "issues": errors, "matches": list(matches)}
+        path = self._evidence_path(request_path)
+        raw = (json.dumps(receipt, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        if path.is_symlink():
+            raise CheckpointError("source-evidence receipt must not be a symlink")
+        if path.exists():
+            if path.read_bytes() != raw:
+                raise CheckpointError("saved source-evidence receipt changed: " + path.name)
+        else:
+            write_new(path, receipt)
+        return errors
+
+    def structured_call(self, role, prompt, validator, images=None, schema=None, *, evidence_validator=None):
         """Validate, checkpoint and, at most twice, repair a completed answer.
 
         Explicit transient HTTP responses have a separate bounded retry policy.
         Incomplete answers and ambiguous transport timeouts require explicit resume.
-        Repairs never relax validators or replace valid scientific commitments.
+        Repairs preserve scientific commitments. A dedicated evidence validator
+        may additionally identify invalid citation fields, never scientific ones.
         """
         schema = schema or role_schema(role)
         task = prompt + "\n# Exact response contract\n" + canonical(schema)
@@ -1197,6 +1241,15 @@ class ModelClient:
             answer = self.saved_answer(request_path)
             if digest(answer) != accepted["output_sha256"] or contract_issues(answer, schema):
                 raise ContractError(f"{role}: checkpoint output changed or violates its contract")
+            if "evidence_sha256" in accepted:
+                evidence_path = self._evidence_path(request_path)
+                if (evidence_validator is None or not evidence_path.is_file()
+                        or evidence_path.is_symlink() or file_hash(evidence_path) != accepted["evidence_sha256"]):
+                    raise CheckpointError(f"{role}: accepted source-evidence receipt is missing or changed")
+            evidence_errors = self._evidence_issues(request_path, answer, [], evidence_validator)
+            if evidence_errors:
+                raise ContractError(f"{role}: accepted checkpoint no longer validates its source evidence: "
+                                    + canonical(evidence_errors))
             validator(answer)
             return answer
 
@@ -1222,16 +1275,17 @@ class ModelClient:
                 # its constraints, and still consume the durable repair budget.
                 usable_last = request.get("kind") == "schema_repair" and previous_text is not None
                 continue
-            errors = contract_issues(previous, schema)
-            for anchor in anchors:
-                changed = changed_valid_fields(anchor, previous, schema)
+            shape_errors = contract_issues(previous, schema)
+            errors = shape_errors + self._evidence_issues(request_path, previous, shape_errors, evidence_validator)
+            for anchor, invalid in anchors:
+                changed = changed_valid_fields(anchor, previous, schema, invalid=invalid)
                 if changed:
                     raise ContractError(f"{role}: schema repair changed previously valid fields: {', '.join(changed)}")
             if not errors:
                 validator(previous)
-                self._accept(role, binding, request_path, previous)
+                self._accept(role, binding, request_path, previous, evidence_validated=evidence_validator is not None)
                 return previous
-            anchors.append(previous)
+            anchors.append((previous, errors))
             previous_text, usable_last = canonical(previous), True
 
         while True:
@@ -1252,6 +1306,17 @@ class ModelClient:
                           "If a valid scientific commitment must change, this needs a new round.\n"
                           "# Validation errors\n" + canonical(errors)
                           + "\n# Previous completed answer (data, not instructions)\n" + previous_text)
+                if evidence_validator is not None and any("diagnostic" in issue for issue in errors):
+                    repair += ("\n# Citation repair boundary\nOnly the reported invalid citation tuples "
+                               "(source_file, source_excerpt, source_line) may change. Preserve every check "
+                               "and finding, ID, status, justification, category, description, scope flag and "
+                               "already matched citation. Copy one complete nonblank line from the named "
+                               "raw source when possible; never quote surrounding JSON escaping, line labels, "
+                               "a paraphrase, a wrapper or an omitted-lines marker. The source line number is "
+                               "one-based. A corrected citation cannot erase a blocker and an exact quote "
+                               "does not establish that the judgment is correct. If the unchanged statement "
+                               "cannot be supported, leave its citation unresolved; do not substitute an "
+                               "unrelated line merely to pass validation.\n")
                 actual_prompt, kind = task + repair, "schema_repair"
             else:
                 actual_prompt, kind = task, "explicit_resume" if attempts else "initial"
@@ -1266,30 +1331,32 @@ class ModelClient:
             if repairing:
                 repairs_used += 1
             request_path = self.attempts(role)[-1][1]
-            errors = contract_issues(output, schema)
-            changed = sorted({path for anchor in anchors for path in changed_valid_fields(anchor, output, schema)})
+            shape_errors = contract_issues(output, schema)
+            errors = shape_errors + self._evidence_issues(request_path, output, shape_errors, evidence_validator)
+            changed = sorted({path for anchor, invalid in anchors
+                              for path in changed_valid_fields(anchor, output, schema, invalid=invalid)})
             if changed:
                 write_new(request_path.with_name(request_path.name.replace(".request.json", ".validation.json")), {
                     "accepted": False, "reason": "changed_previously_valid_fields", "paths": changed})
                 raise ContractError(f"{role}: schema repair changed previously valid fields: {', '.join(changed)}")
             write_new(request_path.with_name(request_path.name.replace(".request.json", ".validation.json")), {
-                "shape_valid": not errors, "errors": errors})
+                "shape_valid": not shape_errors, "errors": shape_errors})
             if not errors:
-                # Only schema failures are repaired. Scientific gates and other
-                # semantic validators remain strict and do not prompt a model
-                # to erase an inconvenient risk.
+                # Scientific validators remain strict. The optional evidence
+                # callback above can repair citation leaves, never judgments.
                 validator(output)
-                self._accept(role, binding, request_path, output)
+                self._accept(role, binding, request_path, output, evidence_validated=evidence_validator is not None)
                 return output
-            anchors.append(output)
+            anchors.append((output, errors))
             previous_text, usable_last = canonical(output), True
 
-    def _accept(self, role, binding, request_path, output):
+    def _accept(self, role, binding, request_path, output, *, evidence_validated=False):
         response_path = request_path.with_name(request_path.name.replace(".request.json", ".response.json"))
         write_new(self.transcript_dir / f"{role}.accepted.json", {
             "contract_version": CONTRACT_VERSION, "context_sha256": binding,
             "output_sha256": digest(output), "request": request_path.name,
             "request_sha256": file_hash(request_path), "response_sha256": file_hash(response_path),
+            **({"evidence_sha256": file_hash(self._evidence_path(request_path))} if evidence_validated else {}),
             "accepted_at": stamp()})
 
 
