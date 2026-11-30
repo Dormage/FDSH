@@ -168,8 +168,13 @@ class TestDataProfilePlanning(unittest.TestCase):
                     "control_responses": [{"control_id": "C1", "disposition": "addressed",
                         "justification": "The threshold was lowered to make the data look sufficient.",
                         "protocol_fields": ["input_requirements"]}]}
-        with self.assertRaisesRegex(discovery.ContractError, "protected protocol field: input_requirements"):
-            discovery.validate_design_revision(document, original, {"FNG-001"}, [{"id": "C1", "text": "Fix the join."}])
+        with self.assertRaisesRegex(discovery.ProtectedDesignFieldError,
+                                    "protected protocol fields: input_requirements") as caught:
+            discovery.validate_design_revision(document, original, {"FNG-001"},
+                                               [{"id": "C1", "text": "Fix the join."}])
+        self.assertEqual([row["path"] for row in caught.exception.issues],
+                         ["/hypotheses/0/input_requirements"])
+        self.assertIn("exact original value", caught.exception.issues[0]["message"])
 
     def test_changed_lock_or_profiled_bytes_cannot_inherit_old_eligibility(self):
         state = ScriptedEndpoint({"proposer": [{"answer": self.proposal(widths=False)}]})
