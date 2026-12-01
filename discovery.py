@@ -2649,11 +2649,11 @@ def revise_design(client, destination, config, context, outputs, hypotheses, adj
             blocks.append("design review exceeds the 32-control budget; scope a new protocol")
             break
         stage = f"{index:02d}"
-        evidence = {"nominated_hypothesis": current, "all_hypotheses": hypotheses,
+        evidence = {"nominated_hypothesis": digests(current), "all_hypotheses": digests(hypotheses),
                     "adjudication": digests(adjudication),
                     "original_role_outputs": digests(outputs),
                     "original_adjudication": digests(original_adjudication),
-                    "carried_controls": controls, "prior_design_revisions": digests(revisions),
+                    "carried_controls": digests(controls), "prior_design_revisions": digests(revisions),
                     "fatal_risk_ids": [f"{role}:{i}" for role in ("skeptic", "measurement_auditor")
                                        for i, _ in enumerate(outputs[role].get("fatal_risks", []))]}
         revision_role = "protocol_reviser_" + stage
